@@ -1,8 +1,9 @@
 # Gradle
 .gradle/
 gradle/
-gradlew
-gradlew.bat
+# gradlew / gradlew.bat 需要入库：此前被忽略导致新克隆没有可执行构建脚本
+# 本机 SDK 路径不入库
+local.properties
 
 # Android
 *.apk

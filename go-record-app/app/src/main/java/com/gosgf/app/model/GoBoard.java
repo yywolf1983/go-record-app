@@ -27,6 +27,8 @@ public class GoBoard {
     public static final int DEFAULT_BOARD_SIZE = 19;
     private static final int SERIALIZE_VERSION = 1;
     private int boardSize = DEFAULT_BOARD_SIZE;
+    /** 贴目：跨 newGame/deserialize 保留，避免新局把用户设置的 7.5 回落成 6.5 */
+    private float komi = DEFAULT_KOMI;
 
     public static final int EMPTY = BoardLogic.EMPTY;
     public static final int BLACK  = BoardLogic.BLACK;
@@ -140,6 +142,7 @@ public class GoBoard {
     private Move koMove;
     private int currentMoveIndex;
     // Superko（全局同形禁着）：当前路径上所有已出现过的局面 hash（棋盘状态 + 轮到谁走）
+    private final java.util.Set<Integer> positionHashes = new java.util.HashSet<>();
     private String blackPlayer;
     private String whitePlayer;
     private String result;
@@ -185,6 +188,9 @@ public class GoBoard {
         handicapMgr.clearHandicapStones();
         handicapMgr.setHandicap(0);
         scoreEstimator = new ScoreEstimator(board);
+        scoreEstimator.setKomi(komi);
+        positionHashes.clear();
+        positionHashes.add(boardHash(board, currentPlayer));
     }
 
     // ==================== 初始化 / 新局 ====================
@@ -214,10 +220,6 @@ public class GoBoard {
             lastErrorMessage = "位置超出棋盘范围";
             return false;
         }
-        if (koMove != null && koMove.x == x && koMove.y == y) {
-            lastErrorMessage = "此处为打劫，不能立即回提";
-            return false;
-        }
         if (board[y][x] != EMPTY) {
             lastErrorMessage = "此处已有棋子";
             return false;
@@ -228,33 +230,43 @@ public class GoBoard {
         tempBoard[y][x] = currentPlayer;
         List<Position> capturedStones = BoardLogic.captureStones(tempBoard, x, y, currentPlayer);
 
-        if (BoardLogic.hasLiberty(tempBoard, x, y, currentPlayer)) {
-            board = tempBoard;
-            handicapMgr.setBoard(board);
-            Move move = new Move(x, y, currentPlayer, capturedStones);
-            moveHistory.add(move);
-            lastMove = move;
-            currentMoveIndex = moveHistory.size() - 1;
-
-            // 单劫（ko）禁着点：本方在 (x,y) 落子恰好提掉对方 1 子，
-            // 禁着点应是“被提子的位置”，对方下一手不能立即回提该点。
-            int opponent = (currentPlayer == BLACK) ? WHITE : BLACK;
-            koMove = (capturedStones.size() == 1)
-                    ? new Move(capturedStones.get(0).x, capturedStones.get(0).y, opponent)
-                    : null;
-
-            // 检测通过后才切换玩家并写入游戏树
-            switchPlayer();
-            if (gameTree.getCurrentNode() != null) {
-                gameTree.addMove(move);
-            }
-
-            lastErrorMessage = "";
-            return true;
+        if (!BoardLogic.hasLiberty(tempBoard, x, y, currentPlayer)) {
+            lastErrorMessage = "自杀着法不允许";
+            return false;
         }
 
-        lastErrorMessage = "自杀着法不允许";
-        return false;
+        int opponent = (currentPlayer == BLACK) ? WHITE : BLACK;
+        // Superko（全局同形禁着）：落子后若与此前任何局面完全相同（含轮走方）即禁止。
+        // 该判定同时覆盖“单劫立即回提”与“循环劫”，且不会误伤倒扑——倒扑后是新局面。
+        int newHash = boardHash(tempBoard, opponent);
+        if (positionHashes.contains(newHash)) {
+            boolean atKoPoint = (koMove != null && koMove.x == x && koMove.y == y);
+            lastErrorMessage = atKoPoint ? "此处为打劫，不能立即回提"
+                    : "循环劫（全局同形）禁着，不能立即提回";
+            return false;
+        }
+
+        board = tempBoard;
+        handicapMgr.setBoard(board);
+        Move move = new Move(x, y, currentPlayer, capturedStones);
+        moveHistory.add(move);
+        lastMove = move;
+        currentMoveIndex = moveHistory.size() - 1;
+
+        // 单劫禁着点：仅用于给出“打劫”提示，是否真的禁止由 superko 决定
+        koMove = (capturedStones.size() == 1)
+                ? new Move(capturedStones.get(0).x, capturedStones.get(0).y, opponent)
+                : null;
+
+        // 检测通过后才切换玩家并写入游戏树
+        switchPlayer();
+        positionHashes.add(newHash);
+        if (gameTree.getCurrentNode() != null) {
+            gameTree.addMove(move);
+        }
+
+        lastErrorMessage = "";
+        return true;
     }
 
     /** 虚手处理 */
@@ -272,44 +284,7 @@ public class GoBoard {
         return true;
     }
 
-    /**
-     * 用于重建棋盘的落子方法（跳过打劫检查）
-     */
-    private boolean placeStoneForReconstruction(int x, int y) {
-        if (x == -1 && y == -1) {
-            Move passMove = new Move(-1, -1, currentPlayer);
-            moveHistory.add(passMove);
-            lastMove = passMove;
-            currentMoveIndex = moveHistory.size() - 1;
-            koMove = null;
-            switchPlayer();
-            return true;
-        }
-
-        if (x < 0 || x >= boardSize || y < 0 || y >= boardSize) return false;
-
-        int[][] tempBoard = BoardLogic.copyBoard(board);
-        tempBoard[y][x] = currentPlayer;
-        List<Position> capturedStones = BoardLogic.captureStones(tempBoard, x, y, currentPlayer);
-
-        if (BoardLogic.hasLiberty(tempBoard, x, y, currentPlayer)) {
-            board = tempBoard;
-            handicapMgr.setBoard(board);
-            Move move = new Move(x, y, currentPlayer, capturedStones);
-            moveHistory.add(move);
-            lastMove = move;
-            currentMoveIndex = moveHistory.size() - 1;
-            int opp = (currentPlayer == BLACK) ? WHITE : BLACK;
-            koMove = (capturedStones.size() == 1)
-                    ? new Move(capturedStones.get(0).x, capturedStones.get(0).y, opp)
-                    : null;
-            switchPlayer();
-            return true;
-        }
-        return false;
-    }
-
-    // ==================== 棋盘辅助 ====================
+// ==================== 棋盘辅助 ====================
 
     private void switchPlayer() {
         currentPlayer = (currentPlayer == BLACK) ? WHITE : BLACK;
@@ -355,7 +330,7 @@ public class GoBoard {
     }
 
     public List<Position> getHandicapPositions(int handicapCount) {
-        return HandicapManager.getHandicapPositions(handicapCount);
+        return HandicapManager.getHandicapPositions(handicapCount, boardSize);
     }
 
     public void applyHandicapStones() {
@@ -434,6 +409,8 @@ public class GoBoard {
         resetBoard();
         applyHandicapStones();
         currentPlayer = firstPlayer;
+        positionHashes.clear();
+        positionHashes.add(boardHash(board, currentPlayer));
 
         String savedErrorMessage = lastErrorMessage;
         lastErrorMessage = "";
@@ -445,6 +422,7 @@ public class GoBoard {
                 // 重放时记录提子数，用于重建 koMove（与 placeStone 保持一致）
                 List<Position> caps = BoardLogic.captureStones(board, pathNode.move.x, pathNode.move.y, currentPlayer);
                 switchPlayer();
+                positionHashes.add(boardHash(board, currentPlayer));
                 // 重建 koMove：仅当这一步恰好提掉对方 1 子（单劫），
                 // 禁着点 = 被提子的位置，nextPlayer(对手) 不能立即回提该点。
                 if (caps != null && caps.size() == 1) {
@@ -457,6 +435,8 @@ public class GoBoard {
                 currentPlayer = pathNode.move.player;
                 switchPlayer();
                 koMove = null;
+                // 虚手不改变盘面，但轮走方变了，仍是一条新局面（与真 superko 一致）
+                positionHashes.add(boardHash(board, currentPlayer));
             }
         }
 
@@ -464,6 +444,8 @@ public class GoBoard {
         currentMoveIndex = moveHistory.size() - 1;
         lastMove = (currentMoveIndex >= 0) ? moveHistory.get(currentMoveIndex) : null;
         // 注：koMove 已在上面重放循环中按最后一步重建；若路径无任何着法则保持 null
+        // 标记（CR/MA/SQ/TR）随节点切换，避免标记串到别的分支
+        applyMarksFromNode(currentNode);
     }
 
     /**
@@ -770,8 +752,12 @@ public class GoBoard {
     }
     public List<Position> detectDeadStones(int player) { ensureScoreEstimator(); return scoreEstimator.detectDeadStones(player); }
 
-    public void setKomi(float komi) { ensureScoreEstimator(); scoreEstimator.setKomi(komi); }
-    public float getKomi() { ensureScoreEstimator(); return scoreEstimator.getKomi(); }
+    public void setKomi(float komi) {
+        this.komi = komi;
+        ensureScoreEstimator();
+        scoreEstimator.setKomi(komi);
+    }
+    public float getKomi() { return komi; }
 
     public List<Position> getBlackTerritoryPositions() { ensureScoreEstimator(); return scoreEstimator.getBlackTerritoryPositions(); }
     public List<Position> getWhiteTerritoryPositions() { ensureScoreEstimator(); return scoreEstimator.getWhiteTerritoryPositions(); }
@@ -835,7 +821,8 @@ public class GoBoard {
         if (cur != null && idMap.containsKey(cur)) currentId = idMap.get(cur);
 
         StringBuilder sb = new StringBuilder();
-        sb.append("T|").append(order.size()).append("|").append(currentId).append("|");
+        // T2 格式：注释以十六进制编码，避免注释内的 , ; | \ 与外层转义互相干扰（旧 T| 可读）
+        sb.append("T2|").append(order.size()).append("|").append(currentId).append("|");
         for (GoBoard.SGFNode n : order) {
             int id = idMap.get(n);
             int pid = (n.parent != null) ? idMap.get(n.parent) : -1;
@@ -847,7 +834,7 @@ public class GoBoard {
             sb.append(id).append(',').append(pid).append(',').append(branch).append(',')
               .append(x).append(',').append(y).append(',').append(player).append(',')
               .append(comment.length()).append(',')
-              .append(BoardSerializer.escapeString(comment)).append(';');
+              .append(toHex(comment.getBytes(java.nio.charset.StandardCharsets.UTF_8))).append(';');
         }
         return sb.toString();
     }
@@ -871,6 +858,7 @@ public class GoBoard {
             if (sections.length < 4) return false;
             int count = Integer.parseInt(sections[1]);
             int currentId = Integer.parseInt(sections[2]);
+            boolean hexComment = "T2".equals(sections[0]);
             String nodesStr = sections[3];
 
             java.util.Map<Integer, GoBoard.SGFNode> byId = new java.util.HashMap<>();
@@ -891,8 +879,16 @@ public class GoBoard {
                 if (comma < 0) continue;
                 int clen = Integer.parseInt(f[6].substring(0, comma));
                 String commentRaw = f[6].substring(comma + 1);
-                String comment = BoardSerializer.unescapeString(commentRaw);
-                if (comment.length() > clen) comment = comment.substring(0, clen);
+                String comment;
+                if (hexComment) {
+                    byte[] raw = fromHex(commentRaw);
+                    comment = (raw != null)
+                            ? new String(raw, java.nio.charset.StandardCharsets.UTF_8) : "";
+                } else {
+                    // 旧 T| 格式：注释经外层次转义，此处还原并截断
+                    comment = BoardSerializer.unescapeString(commentRaw);
+                    if (comment.length() > clen) comment = comment.substring(0, clen);
+                }
 
                 GoBoard.SGFNode n = new GoBoard.SGFNode(null);
                 if (x >= 0 && y >= 0 && player != 0) {
@@ -966,6 +962,111 @@ public class GoBoard {
         }
     }
 
+    /** 字节数组转十六进制（不引入 android.util.Base64，便于单测与低版本运行） */
+    private static String toHex(byte[] data) {
+        StringBuilder h = new StringBuilder(data.length * 2);
+        for (byte b : data) {
+            h.append(Character.forDigit((b >> 4) & 0xF, 16))
+             .append(Character.forDigit(b & 0xF, 16));
+        }
+        return h.toString();
+    }
+
+    private static byte[] fromHex(String s) {
+        if (s == null || (s.length() & 1) != 0) return null;
+        byte[] out = new byte[s.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            int hi = Character.digit(s.charAt(i * 2), 16);
+            int lo = Character.digit(s.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) return null;
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    /** 局面哈希：棋盘内容 + 轮走方 */
+    private int boardHash(int[][] b, int player) {
+        int h = 17;
+        if (b != null) {
+            for (int[] row : b) {
+                if (row == null) continue;
+                for (int v : row) {
+                    h = h * 31 + v;
+                }
+            }
+        }
+        return h * 31 + player;
+    }
+
+    /** 加载棋谱后：光标停在根，但 moveHistory 记录主线全部走子（步数显示/跳转依赖） */
+    public void syncMoveHistoryFromMainLine() {
+        moveHistory.clear();
+        SGFNode n = gameTree.getRoot();
+        while (n != null && !n.children.isEmpty()) {
+            n = n.children.get(0);
+            if (n.move != null) {
+                moveHistory.add(new Move(n.move.x, n.move.y, n.move.player));
+            }
+        }
+        currentMoveIndex = -1;
+        lastMove = null;
+        koMove = null;
+    }
+
+    /** 把当前标记写回光标节点属性，使标记随节点一起序列化/存盘 */
+    public void persistMarksToCurrentNode() {
+        SGFNode n = gameTree.getCurrentNode();
+        if (n == null) return;
+        n.properties.remove("CR");
+        n.properties.remove("MA");
+        n.properties.remove("SQ");
+        n.properties.remove("TR");
+        putVertices(n, "CR", markManager.getMarks());
+        putVertices(n, "MA", markManager.getCrossMarks());
+        putVertices(n, "SQ", markManager.getSquareMarks());
+        putVertices(n, "TR", markManager.getTriangleMarks());
+    }
+
+    private void putVertices(SGFNode n, String key, List<Position> positions) {
+        if (positions == null || positions.isEmpty()) return;
+        StringBuilder sb = new StringBuilder();
+        for (Position p : positions) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append((char) ('a' + p.x)).append((char) ('a' + p.y));
+        }
+        java.util.List<String> values = new java.util.ArrayList<>();
+        values.add(sb.toString());
+        n.properties.put(key, values);
+    }
+
+    /** 切换到某节点时，用该节点的 CR/MA/SQ/TR 重建标记，避免标记跨局面泄漏 */
+    private void applyMarksFromNode(SGFNode n) {
+        markManager.clearMarks();
+        if (n == null || n.properties == null) return;
+        for (int[] c : parseVertices(n, "CR")) markManager.addMark(c[0], c[1]);
+        for (int[] c : parseVertices(n, "MA")) markManager.addCrossMark(c[0], c[1]);
+        for (int[] c : parseVertices(n, "SQ")) markManager.addSquareMark(c[0], c[1]);
+        for (int[] c : parseVertices(n, "TR")) markManager.addTriangleMark(c[0], c[1]);
+    }
+
+    private List<int[]> parseVertices(SGFNode n, String key) {
+        List<int[]> out = new ArrayList<>();
+        java.util.List<String> values = n.properties.get(key);
+        if (values == null) return out;
+        for (String value : values) {
+            if (value == null) continue;
+            for (String token : value.trim().split("\\s+")) {
+                if (token.length() < 2) continue;
+                int x = token.charAt(0) - 'a';
+                int y = token.charAt(1) - 'a';
+                if (x >= 0 && x < boardSize && y >= 0 && y < boardSize) {
+                    out.add(new int[]{x, y});
+                }
+            }
+        }
+        return out;
+    }
+
     private GoBoard.SGFNode lastLeaf(GoBoard.SGFNode node) {
         while (node != null && !node.children.isEmpty()
                 && node.children.get(0) != null) {
@@ -1011,7 +1112,8 @@ public class GoBoard {
         koMove = null;
 
         // 优先用完整游戏树片段重建（含变着分支，光标精确恢复）
-        if (state.gameTreeBlob != null && state.gameTreeBlob.startsWith("T|")
+        if (state.gameTreeBlob != null && (state.gameTreeBlob.startsWith("T|")
+                || state.gameTreeBlob.startsWith("T2|"))
                 && applyGameTreeBlob(state.gameTreeBlob, state.currentStep)) {
             // 已在 applyGameTreeBlob 内完成树重建与光标定位
         } else if (!moveHistory.isEmpty()) {
@@ -1038,8 +1140,9 @@ public class GoBoard {
             gameTree.setRoot(new SGFNode(null));
         }
 
-        // 更新 ScoreEstimator
+        // 更新 ScoreEstimator（贴目沿用内存中的设置）
         scoreEstimator = new ScoreEstimator(board);
+        scoreEstimator.setKomi(komi);
     }
 
     public String serializeSimple() {

@@ -274,87 +274,7 @@ public class MokuRecognizer {
         return r.corners;
     }
 
-    /**
-     * 手动注入角点吸附:在每个角点附近 ±SEARCH_R 像素窗口内,
-     * 用"棋盘角点"特征(两条暗线交叉)评分找最优位置,弥补手指拖拽的定位误差。
-     * 评分 = Harris 角点响应 × 中心暗度权重(棋盘线是暗的,棋子边缘中心亮会被削弱)。
-     * 找不到强特征时保持原位置(不激进修改)。
-     */
-    private static float[][] refineCornersToGrid(Bitmap bmp, float[][] corners, boolean[] locked) {
-        int w = bmp.getWidth();
-        int h = bmp.getHeight();
-        if (w <= 0 || h <= 0) return corners;
-        float[] gray = new float[w * h];
-        int[] pix = new int[w * h];
-        bmp.getPixels(pix, 0, w, 0, 0, w, h);
-        for (int i = 0; i < pix.length; i++) {
-            int p = pix[i];
-            gray[i] = ((p >> 16) & 0xFF) * 0.299f
-                    + ((p >> 8) & 0xFF) * 0.587f
-                    + (p & 0xFF) * 0.114f;
-        }
-        final int SEARCH_R = 24; // 搜索半径
-        final int NBR = 5;       // Harris 结构张量邻域半径
-        float[][] out = new float[4][2];
-        for (int c = 0; c < 4; c++) {
-            int cx = Math.round(corners[c][0]);
-            int cy = Math.round(corners[c][1]);
-            out[c][0] = corners[c][0];
-            out[c][1] = corners[c][1];
-            // 已被模型再校准吸附的角点:模型定位更准,不再用 Harris 图像特征拉偏
-            if (locked != null && locked[c]) {
-                Log.d(TAG, String.format("角点%d 已由模型吸附, 跳过 Harris", c));
-                continue;
-            }
-            float bestScore = -Float.MAX_VALUE;
-            int bx = cx, by = cy;
-            for (int dy = -SEARCH_R; dy <= SEARCH_R; dy++) {
-                for (int dx = -SEARCH_R; dx <= SEARCH_R; dx++) {
-                    int x = cx + dx;
-                    int y = cy + dy;
-                    if (x < NBR || x >= w - NBR - 1 || y < NBR || y >= h - NBR - 1) continue;
-                    float ixx = 0, iyy = 0, ixy = 0;
-                    for (int yy = -NBR; yy <= NBR; yy++) {
-                        for (int xx = -NBR; xx <= NBR; xx++) {
-                            int x0 = x + xx;
-                            int y0 = y + yy;
-                            float gx = gray[y0 * w + Math.min(w - 1, x0 + 1)]
-                                     - gray[y0 * w + Math.max(0, x0 - 1)];
-                            float gy = gray[Math.min(h - 1, y0 + 1) * w + x0]
-                                     - gray[Math.max(0, y0 - 1) * w + x0];
-                            ixx += gx * gx;
-                            iyy += gy * gy;
-                            ixy += gx * gy;
-                        }
-                    }
-                    float det = ixx * iyy - ixy * ixy;
-                    float trace = ixx + iyy;
-                    float harris = det - 0.06f * trace * trace;
-                    // 棋盘角交叉处中心像素通常是暗的(线交叉);棋子边缘中心不暗,降低误吸
-                    float centerDark = 255f - gray[y * w + x];
-                    float score = harris * (0.5f + centerDark / 255f);
-                    if (score > bestScore) {
-                        bestScore = score;
-                        bx = x;
-                        by = y;
-                    }
-                }
-            }
-            // 只在找到显著特征时才替换(避免背景杂乱区域被吸到无关位置)
-            if (bestScore > 50f && (Math.abs(bx - cx) + Math.abs(by - cy)) > 1) {
-                out[c][0] = bx;
-                out[c][1] = by;
-                Log.d(TAG, String.format("角点%d 吸附: (%d,%d) → (%d,%d), score=%.1f",
-                        c, cx, cy, bx, by, bestScore));
-            } else {
-                Log.d(TAG, String.format("角点%d 保持原位: (%d,%d), score=%.1f",
-                        c, cx, cy, bestScore));
-            }
-        }
-        return out;
-    }
-
-    /**
+/**
      * 全空重试:高阈值(抗误检)漏检导致一个棋子都没识别到时,
      * 用较低阈值(保召回)对原始图重新识别一次。低阈值结果不再重试,避免死循环。
      * @param extCorners 手动注入的四角(可能为 null=自动检测),重试时保持一致。
@@ -502,21 +422,7 @@ public class MokuRecognizer {
         return new float[][]{outL, outB};
     }
 
-    /** 水平翻转 Bitmap (用于 TTA)。 */
-    private static Bitmap flipHorizontal(Bitmap src) {
-        android.graphics.Matrix m = new android.graphics.Matrix();
-        m.preScale(-1, 1);
-        return Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true);
-    }
-
-    /** 垂直翻转 Bitmap (用于 TTA)。 */
-    private static Bitmap flipVertical(Bitmap src) {
-        android.graphics.Matrix m = new android.graphics.Matrix();
-        m.preScale(1, -1);
-        return Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true);
-    }
-
-    /**
+/**
      * 4 路 TTA (Test Time Augmentation): 原图 + 水平翻转 + 垂直翻转 + 180°旋转,
      * 合并 4 组检测结果 (1200 query) 后 postprocess。
      * 利用棋盘 4 重对称性,让 4 个视角互相投票补全漏检。
@@ -552,137 +458,7 @@ public class MokuRecognizer {
                 out[0].length / NUM_CLASSES, uniformGrid, rs, externalCorners);
     }
 
-    /**
-     * 阶段 1 用:从推理输出提取棋盘角点候选(class=2)。
-     * 角点是最可靠的棋盘位置信号(低阈值 CORNER_MIN_THRESHOLD,与 postprocess 口径一致),
-     * 供阶段 2 做透视拉正裁剪(棋盘四角→正方形,背景完全裁掉)。
-     * 返回按置信度降序、就近去重后的候选(至少 2 个才可能有意义)。
-     */
-    private static List<Detection> extractCornerCandidates(float[] logits, float[] predBoxes,
-                                                           LetterboxInfo lb,
-                                                           int imgW, int imgH) {
-        List<Detection> corners = new ArrayList<>();
-        int nq = logits.length / NUM_CLASSES;
-        for (int i = 0; i < nq; i++) {
-            int logitBase = i * NUM_CLASSES;
-            int bestClass = 0;
-            float bestScore = logits[logitBase];
-            for (int c = 1; c < NUM_CLASSES; c++) {
-                if (logits[logitBase + c] > bestScore) {
-                    bestScore = logits[logitBase + c];
-                    bestClass = c;
-                }
-            }
-            bestScore = sigmoid(bestScore);
-            if (bestClass != CLASS_BOARD_CORNER || bestScore < CORNER_MIN_THRESHOLD) continue;
-            int boxBase = i * 4;
-            float cx = (predBoxes[boxBase] * INPUT_SIZE - lb.padX) / lb.scaleX;
-            float cy = (predBoxes[boxBase + 1] * INPUT_SIZE - lb.padY) / lb.scaleY;
-            corners.add(new Detection(cx, cy, 0f, 0f, CLASS_BOARD_CORNER, bestScore));
-        }
-        if (corners.size() < 2) return corners;
-        // 置信度降序 + 就近去重(模型可能在同一个角附近检出多个)
-        corners.sort((a, b) -> Float.compare(b.score, a.score));
-        List<Detection> dedup = new ArrayList<>();
-        float minDist = Math.max(imgW, imgH) * 0.05f;
-        for (Detection d : corners) {
-            boolean dup = false;
-            for (Detection k : dedup) {
-                if (Math.hypot(d.cx - k.cx, d.cy - k.cy) < minDist) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) dedup.add(d);
-        }
-        return dedup;
-    }
-
-    /**
-     * 阶段 1 用:从推理输出计算棋子 bbox (粗略, 用于自动裁剪定位)。
-     * pred_boxes 为 [0,1] 归一化到 INPUT_SIZE×INPUT_SIZE (含 letterbox padding),
-     * 需用 letterbox 信息映射回原图坐标: orig = (n*INPUT_SIZE - pad) / scale。
-     * <p>
-     * 抗误检要点:
-     * 1. 使用与 postprocess 一致的类别感知阈值过滤,避免把低分背景纹理纳入;
-     * 2. 包围盒用稳健统计(剔除最外 5% 离群点)计算,防止个别误检把 bbox 撑大、
-     *    把棋盘周围的错误也裁进精简识别区域。
-     */
-    private float[] computeStonesBBox(float[] logits, float[] predBoxes,
-                                       int imgW, int imgH, float threshold,
-                                       LetterboxInfo lb) {
-        List<Float> xs = new ArrayList<>();
-        List<Float> ys = new ArrayList<>();
-        List<Float> cxs = new ArrayList<>(); // 角点:棋盘位置最可靠信号,裁剪定位一并使用
-        List<Float> cys = new ArrayList<>();
-        int nq = logits.length / NUM_CLASSES; // query 数动态(RT-DETR=300, YOLOv8=过滤后候选数)
-        for (int i = 0; i < nq; i++) {
-            int logitBase = i * NUM_CLASSES;
-            int bestClass = 0;
-            float bestScore = logits[logitBase];
-            for (int c = 1; c < NUM_CLASSES; c++) {
-                if (logits[logitBase + c] > bestScore) {
-                    bestScore = logits[logitBase + c];
-                    bestClass = c;
-                }
-            }
-            bestScore = sigmoid(bestScore);
-            int boxBase = i * 4;
-            // letterbox 坐标逆映射: 640 归一化 → 去掉 padding → 还原原图比例
-            float cx = (predBoxes[boxBase] * INPUT_SIZE - lb.padX) / lb.scaleX;
-            float cy = (predBoxes[boxBase + 1] * INPUT_SIZE - lb.padY) / lb.scaleY;
-            // 落在 padding 区的误检会映射到图像外,夹到边界内供裁剪定位用
-            cx = Math.max(0, Math.min(cx, imgW - 1));
-            cy = Math.max(0, Math.min(cy, imgH - 1));
-            if (bestClass == CLASS_BOARD_CORNER) {
-                // 角点用低阈值(与 postprocess 一致),直接作为棋盘区域信号
-                if (bestScore >= CORNER_MIN_THRESHOLD) {
-                    cxs.add(cx);
-                    cys.add(cy);
-                }
-                continue;
-            }
-            // 统一阈值:与 postprocess/Kaya decode 一致,黑白子不区分
-            if (bestScore < threshold) continue;
-            xs.add(cx);
-            ys.add(cy);
-        }
-        int count = xs.size();
-        int cornerCount = cxs.size();
-        Log.i(TAG, "阶段 1 检测: 棋子 " + count + " 个, 角点 " + cornerCount
-                + " 个 (用于自动裁剪定位)");
-        if (count == 0 && cornerCount == 0) return null;
-
-        // 棋子包围盒:各方向剔除最外 5% 离群点,避免个别误检撑大 bbox
-        float[] stoneBox = null;
-        if (count > 0) {
-            Collections.sort(xs);
-            Collections.sort(ys);
-            int trim = Math.max(0, (int) (count * 0.05f));
-            int lo = trim, hi = count - 1 - trim;
-            if (hi <= lo) { lo = 0; hi = count - 1; } // 点数过少时不剔除
-            stoneBox = new float[]{xs.get(lo), ys.get(lo), xs.get(hi), ys.get(hi)};
-        }
-        // 角点包围盒:角点贴近棋盘四角,外接矩形即为棋盘区域
-        float[] cornerBox = null;
-        if (cornerCount > 0) {
-            Collections.sort(cxs);
-            Collections.sort(cys);
-            cornerBox = new float[]{cxs.get(0), cys.get(0),
-                    cxs.get(cornerCount - 1), cys.get(cornerCount - 1)};
-        }
-        // 并集:角点撑开棋子漏掉的棋盘边,棋子补上角点漏检的边
-        if (stoneBox != null && cornerBox != null) {
-            return new float[]{
-                    Math.min(stoneBox[0], cornerBox[0]),
-                    Math.min(stoneBox[1], cornerBox[1]),
-                    Math.max(stoneBox[2], cornerBox[2]),
-                    Math.max(stoneBox[3], cornerBox[3])};
-        }
-        return (stoneBox != null) ? stoneBox : cornerBox;
-    }
-
-    /**
+/**
      * 把 ONNX Runtime 返回的多维 float 数组(可能 1D/2D/3D)拍平成一维 float[]。
      * 不同 shape 返回不同维度: [N] → float[], [1,N,M] → float[][][] 等。
      * 按行优先顺序展开,长度截断到 expected。
@@ -1005,6 +781,27 @@ public class MokuRecognizer {
             // 不再做 Harris 吸附 —— 角上有棋子时, 棋子中心(=正确交叉点)是均匀色块,
             // Harris 响应弱, 反而会把角点吸到棋子边缘或邻近线交叉, 导致整盘向内偏移一格。
             corners = externalCorners;
+            // 手动四角是唯一入口，必须做几何校验：四角退化/交叉/凹形时若继续映射，
+            // 会产出“识别成功但整盘平移”的错棋谱，且用户无从察觉。
+            if (areCornersDegenerate(corners, imgW, imgH)) {
+                out.corners = corners;
+                out.cornersDetected = false;
+                out.blackCount = 0;
+                out.whiteCount = 0;
+                out.message = "四角围成的区域过小或接近退化，请重新标记棋盘四个角";
+                Log.w(TAG, "手动四角退化，放弃识别");
+                return out;
+            }
+            if (!isConvexQuad(corners)) {
+                out.corners = corners;
+                out.cornersDetected = false;
+                out.blackCount = 0;
+                out.whiteCount = 0;
+                out.message = "四角顺序或形状异常（交叉/凹形），请按 左上→右上→右下→左下 重新标记";
+                Log.w(TAG, "手动四角非凸或交叉，放弃识别");
+                return out;
+            }
+            corners = clampCorners(corners, imgW, imgH);
             Log.i(TAG, "手动注入 4 角(直接使用, 不吸附): "
                     + String.format("TL(%.0f,%.0f) TR(%.0f,%.0f) BR(%.0f,%.0f) BL(%.0f,%.0f)",
                         corners[0][0], corners[0][1], corners[1][0], corners[1][1],
@@ -1068,6 +865,22 @@ public class MokuRecognizer {
     }
 
     // ==================== 角点补全/排序 ====================
+
+    /** 四点是否构成凸四边形（顺序 TL→TR→BR→BL）；交叉或凹形会得到错误的单应矩阵。 */
+    private static boolean isConvexQuad(float[][] c) {
+        if (c == null || c.length < 4) return false;
+        int sign = 0;
+        for (int i = 0; i < 4; i++) {
+            float[] a = c[i];
+            float[] b = c[(i + 1) % 4];
+            float[] d = c[(i + 2) % 4];
+            float cross = (b[0] - a[0]) * (d[1] - b[1]) - (b[1] - a[1]) * (d[0] - b[0]);
+            if (cross == 0) return false;
+            int s = (cross > 0) ? 1 : -1;
+            if (sign == 0) sign = s; else if (s != sign) return false;
+        }
+        return true;
+    }
 
     private static float[][] pickTop4Corners(List<Detection> cornerCandidates, int imgW, int imgH) {
         // 过滤图像四角假阳性: x 和 y 同时在边缘 5% 内的是图像角落, 不是棋盘角点
@@ -1441,17 +1254,7 @@ public class MokuRecognizer {
         return new float[]{a, b};
     }
 
-    /** 鞋带公式计算 4 角多边形有向面积绝对值。 */
-    private static float shoeLaceArea(float[][] p) {
-        float s = 0;
-        for (int i = 0; i < 4; i++) {
-            int j = (i + 1) % 4;
-            s += p[i][0] * p[j][1] - p[j][0] * p[i][1];
-        }
-        return Math.abs(s) / 2f;
-    }
-
-    /** 4 角 bbox 面积 / 图像面积,用于检测 4 角是否覆盖了合理范围。 */
+/** 4 角 bbox 面积 / 图像面积,用于检测 4 角是否覆盖了合理范围。 */
     private static float computeCornerCoverageRatio(float[][] corners, int w, int h) {
         float minX = Float.MAX_VALUE, maxX = Float.MIN_VALUE;
         float minY = Float.MAX_VALUE, maxY = Float.MIN_VALUE;
@@ -1995,138 +1798,7 @@ public class MokuRecognizer {
         return n > 0 ? sum / n : Float.MAX_VALUE;
     }
 
-    /**
-     * 增强颜色二次验证:
-     *  - 棋子采样使用内缩半径(避开棋子边缘阴影/反光高光带)
-     *  - 棋盘背景采样 16 方向 2× 半径,远离棋子阴影
-     *  - 使用裁剪均值(去掉 top/bottom 10% 极值)抗噪
-     *  - 自适应阈值:根据局部对比度(|d|/std)决策,比固定阈值更稳
-     */
-    private static void verifyStonesColor(List<Detection> stones,
-                                          android.graphics.Bitmap bmp,
-                                          RecognitionSettings rs) {
-        if (bmp == null || stones.isEmpty()) return;
-        final int w = bmp.getWidth();
-        final int h = bmp.getHeight();
-        int corrected = 0;
-
-        // 预取整幅图像像素数组(避免 getPixel 反复 JNI 调用)
-        int[] pix = new int[w * h];
-        try { bmp.getPixels(pix, 0, w, 0, 0, w, h); }
-        catch (Exception e) { pix = null; }
-
-        for (Detection d : stones) {
-            int cx = Math.round(d.cx);
-            int cy = Math.round(d.cy);
-            if (cx < 8 || cx >= w - 8 || cy < 8 || cy >= h - 8) continue;
-
-            int stoneR = Math.max(4, (int) (Math.min(d.w, d.h) * 0.35f));
-
-            // ===== 棋子亮度:内缩半径 40% 的正方形采样 =====
-            // 只采真正的中心区域 (5x5 以内),避开棋子阴影外沿和反光高光边
-            int innerR = Math.max(2, Math.min(stoneR / 2, 5));
-            java.util.List<Float> sVals = new java.util.ArrayList<>(innerR * innerR * 4);
-            for (int y = cy - innerR; y <= cy + innerR; y++) {
-                for (int x = cx - innerR; x <= cx + innerR; x++) {
-                    if (x < 0 || x >= w || y < 0 || y >= h) continue;
-                    int px = pix != null ? pix[y * w + x] : bmp.getPixel(x, y);
-                    float lum = lumOf(px);
-                    sVals.add(lum);
-                }
-            }
-            if (sVals.isEmpty()) continue;
-            float stoneLum = trimmedMean(sVals); // 去掉 10% 极端值
-
-            // ===== 棋盘背景亮度:16 方向 2× stoneR 环形采样 =====
-            // 放在棋子 2 倍半径外(避免阴影覆盖),采样半径=背景一个格子内的棋盘木色
-            int ringDist = Math.max(8, Math.round(stoneR * 2.0f));
-            final int NUM_DIRS = 16;
-            java.util.List<Float> bVals = new java.util.ArrayList<>(NUM_DIRS);
-            for (int k = 0; k < NUM_DIRS; k++) {
-                double ang = k * 2.0 * Math.PI / NUM_DIRS;
-                int rx = (int) Math.round(cx + Math.cos(ang) * ringDist);
-                int ry = (int) Math.round(cy + Math.sin(ang) * ringDist);
-                if (rx < 2 || rx >= w - 2 || ry < 2 || ry >= h - 2) continue;
-                // 每个方向采 3x3 小块再取平均(抗木纹纹理噪声)
-                float bl = 0; int bc = 0;
-                for (int dy2 = -1; dy2 <= 1; dy2++) {
-                    for (int dx2 = -1; dx2 <= 1; dx2++) {
-                        int px = pix != null ? pix[(ry + dy2) * w + (rx + dx2)]
-                                             : bmp.getPixel(rx + dx2, ry + dy2);
-                        bl += lumOf(px); bc++;
-                    }
-                }
-                if (bc > 0) bVals.add(bl / bc);
-            }
-            if (bVals.size() < 4) continue;
-            float boardLum = trimmedMean(bVals);
-
-            // ===== 自适应阈值决策 =====
-            // 对比度:用背景亮度标准差(木纹变化程度)估计
-            float bgStd = stdDev(bVals, boardLum);
-            // 归一化决策边界:棋子比棋盘暗/亮 n 倍背景标准差
-            //   |diff| > k * max(std, 8), k 由设置 boundaryK 控制
-            float k = rs.boundaryK;
-            float boundary = Math.max(8f, k * bgStd);
-            // 最小/最大绝对门限(极端光照下兜底 / 防止低噪声场景过于敏感),由设置控制
-            boundary = Math.max(boundary, rs.boundaryMin);
-            boundary = Math.min(boundary, rs.boundaryMax);
-
-            float diff = stoneLum - boardLum;
-            int newClass = d.classId;
-            // 相对判断优先(自适应)
-            if (diff < -boundary) newClass = CLASS_BLACK_STONE;
-            else if (diff > boundary) newClass = CLASS_WHITE_STONE;
-            // 绝对亮度兜底(极端亮/暗直接判),由设置 absBlackLum/absWhiteLum 控制
-            else if (stoneLum < rs.absBlackLum) newClass = CLASS_BLACK_STONE;
-            else if (stoneLum > rs.absWhiteLum) newClass = CLASS_WHITE_STONE;
-
-            if (newClass != d.classId) {
-                if (corrected < 10) { // 只打前 10 条日志避免刷屏
-                    Log.d(TAG, String.format("颜色修正: (%.0f,%.0f) 模型=%s "
-                                    + "石=%.0f 盘=%.0f 差=%.0f σbg=%.0f θ=%.0f → %s",
-                            d.cx, d.cy,
-                            d.classId == CLASS_BLACK_STONE ? "黑" : "白",
-                            stoneLum, boardLum, diff, bgStd, boundary,
-                            newClass == CLASS_BLACK_STONE ? "黑" : "白"));
-                }
-                d.classId = newClass;
-                corrected++;
-            }
-        }
-        if (corrected > 0) {
-            Log.i(TAG, "增强颜色验证修正 " + corrected + " 个棋子");
-        }
-    }
-
-    private static float lumOf(int px) {
-        int r = (px >> 16) & 0xFF;
-        int g = (px >> 8) & 0xFF;
-        int b = px & 0xFF;
-        return 0.299f * r + 0.587f * g + 0.114f * b;
-    }
-
-    /** 裁剪均值:去掉最高/最低各 10% 后求平均,抗极端值(高光/阴影像素)。 */
-    private static float trimmedMean(java.util.List<Float> vals) {
-        if (vals.isEmpty()) return 0;
-        int n = vals.size();
-        java.util.Collections.sort(vals);
-        int lo = (int) Math.ceil(n * 0.10);
-        int hi = n - (int) Math.ceil(n * 0.10);
-        if (hi <= lo) return vals.get(n / 2); // 退化到中值
-        float sum = 0; int c = 0;
-        for (int i = lo; i < hi; i++) { sum += vals.get(i); c++; }
-        return c > 0 ? sum / c : vals.get(n / 2);
-    }
-
-    private static float stdDev(java.util.List<Float> vals, float mean) {
-        if (vals.size() < 2) return 0;
-        float s = 0;
-        for (float v : vals) { float d = v - mean; s += d * d; }
-        return (float) Math.sqrt(s / (vals.size() - 1));
-    }
-
-    // ==================== 工具 ====================
+// ==================== 工具 ====================
 
     private static float sigmoid(float x) {
         return 1f / (1f + (float) Math.exp(-x));
@@ -2158,488 +1830,9 @@ public class MokuRecognizer {
         }
     }
 
-    /**
-     * 非极大值抑制 (NMS):按 score 降序排列,依次保留高分检测,
-     * 移除与已保留检测 IoU > iouThreshold 的低分检测。
-     * 跨类别执行 (黑白棋子不会在同一位置重叠,故全局 NMS 更合理)。
-     */
-    private static List<Detection> applyNMS(List<Detection> dets, float iouThreshold) {
-        if (dets.size() <= 1) return new ArrayList<>(dets);
-        List<Detection> sorted = new ArrayList<>(dets);
-        sorted.sort((a, b) -> Float.compare(b.score, a.score));
-        List<Detection> kept = new ArrayList<>();
-        boolean[] suppressed = new boolean[sorted.size()];
-        for (int i = 0; i < sorted.size(); i++) {
-            if (suppressed[i]) continue;
-            kept.add(sorted.get(i));
-            for (int j = i + 1; j < sorted.size(); j++) {
-                if (suppressed[j]) continue;
-                if (sorted.get(i).iou(sorted.get(j)) > iouThreshold) {
-                    suppressed[j] = true;
-                }
-            }
-        }
-        return kept;
-    }
+// ==================== 漏检恢复:网格反投影 + 像素验证 ====================
 
-    /**
-     * 加权框融合 (Weighted Boxes Fusion, WBF / ZFTurbo):
-     * 对 TTA 多路产生的重叠检测框,不硬丢弃低分框,而是按置信度加权平均取中心和尺寸。
-     * 相比 NMS:中心定位更准 (多视角投票),网格偏差更小 → 更多棋子通过 MAX_DEVIATION 过滤。
-     *
-     * 算法:
-     *   1. 按 score 降序遍历
-     *   2. 每个检测与所有 cluster 的 "代表框" 算 IoU;匹配到第一个 IoU>阈值的 cluster
-     *   3. 加入 cluster 后更新 cluster 代表框 = 当前内部加权均值(online 更新)
-     *   4. 每个 cluster 产出 1 个融合检测
-     */
-    private static List<Detection> applyWBF(List<Detection> dets, float iouThreshold) {
-        int N = dets.size();
-        if (N <= 1) return new ArrayList<>(dets);
-
-        // 按 score 降序
-        List<Detection> sorted = new ArrayList<>(dets);
-        sorted.sort((a, b) -> Float.compare(b.score, a.score));
-
-        // 每个 cluster:存 det 列表 + 运行时加权中心/尺寸(online 融合代表框)
-        List<List<Detection>> clusters = new ArrayList<>();
-        // 每个 cluster 的 "加权和 / 总权重",用作代表框做 IoU 匹配
-        List<float[]> clusterRep = new ArrayList<>(); // [wCx, wCy, wW, wH, wSum]
-        // 每个 cluster 的 class 加权票数: [sumBlackScore, sumWhiteScore]
-        List<float[]> classVote = new ArrayList<>();
-
-        for (Detection d : sorted) {
-            int bestIdx = -1;
-            float bestIoU = 0;
-            for (int i = 0; i < clusters.size(); i++) {
-                float[] rep = clusterRep.get(i);
-                float ws = rep[4];
-                if (ws <= 0) continue;
-                float rcx = rep[0] / ws, rcy = rep[1] / ws;
-                float rw  = rep[2] / ws, rh  = rep[3] / ws;
-                // 构造虚拟 Detection 算 IoU
-                float iou = iouOf(rcx, rcy, rw, rh, d.cx, d.cy, d.w, d.h);
-                if (iou > bestIoU && iou > iouThreshold) {
-                    bestIoU = iou;
-                    bestIdx = i;
-                }
-            }
-            if (bestIdx < 0) {
-                // 新 cluster
-                List<Detection> cl = new ArrayList<>();
-                cl.add(d);
-                clusters.add(cl);
-                clusterRep.add(new float[]{
-                        d.cx * d.score, d.cy * d.score,
-                        d.w * d.score, d.h * d.score,
-                        d.score
-                });
-                float[] votes = new float[2];
-                votes[d.classId == CLASS_BLACK_STONE ? 0 : 1] = d.score;
-                classVote.add(votes);
-            } else {
-                clusters.get(bestIdx).add(d);
-                float[] rep = clusterRep.get(bestIdx);
-                rep[0] += d.cx * d.score;
-                rep[1] += d.cy * d.score;
-                rep[2] += d.w * d.score;
-                rep[3] += d.h * d.score;
-                rep[4] += d.score;
-                float[] v = classVote.get(bestIdx);
-                v[d.classId == CLASS_BLACK_STONE ? 0 : 1] += d.score;
-            }
-        }
-
-        // 每个 cluster 产出 1 个融合 Detection
-        List<Detection> out = new ArrayList<>(clusters.size());
-        for (int i = 0; i < clusters.size(); i++) {
-            List<Detection> cl = clusters.get(i);
-            if (cl.isEmpty()) continue;
-            float[] rep = clusterRep.get(i);
-            float ws = rep[4];
-            float cx = rep[0] / ws, cy = rep[1] / ws;
-            float w  = rep[2] / ws, h  = rep[3] / ws;
-            // class:以加权和高的类为准 (黑+0 vs 白+1)
-            float[] v = classVote.get(i);
-            int cls = (v[0] >= v[1]) ? CLASS_BLACK_STONE : CLASS_WHITE_STONE;
-            // 融合后的 score:原 WBF 取平均,这里取 max(保序) + 融合增益 10%
-            float maxSc = 0; float sumSc = 0;
-            for (Detection x : cl) {
-                if (x.score > maxSc) maxSc = x.score;
-                sumSc += x.score;
-            }
-            int t = cl.size();
-            float avg = sumSc / t;
-            // 融合 score:折中策略,既保留 max 的判别性,又体现多视角一致度
-            float fusedScore = Math.min(1.0f, 0.75f * maxSc + 0.35f * avg * Math.min(t, 4) / 4f);
-            out.add(new Detection(cx, cy, w, h, cls, fusedScore));
-        }
-        return out;
-    }
-
-    private static float iouOf(float acx, float acy, float aw, float ah,
-                               float bcx, float bcy, float bw, float bh) {
-        float x1 = Math.max(acx - aw / 2f, bcx - bw / 2f);
-        float y1 = Math.max(acy - ah / 2f, bcy - bh / 2f);
-        float x2 = Math.min(acx + aw / 2f, bcx + bw / 2f);
-        float y2 = Math.min(acy + ah / 2f, bcy + bh / 2f);
-        float iw = Math.max(0, x2 - x1), ih = Math.max(0, y2 - y1);
-        float inter = iw * ih;
-        float union = aw * ah + bw * bh - inter;
-        return union > 0 ? inter / union : 0;
-    }
-
-    // ==================== 漏检恢复:网格反投影 + 像素验证 ====================
-
-    /**
-     * 模型漏检恢复。思路:
-     *   棋盘 4 角 → 单应性矩阵 H (图像→网格[0,1])
-     *   求 H⁻¹ (网格→图像),把 19×19 每个空位的 (col/18, row/18) 投影回原图位置,
-     *   用与 verifyStonesColor 完全一致的"棋子vs背景"亮度逻辑验证是否真有棋子。
-     *   为减少误检,只在空位"邻域有 ≥2 个已识别棋子"(位于有棋的局部区域)时触发。
-     *
-     * 返回补回的棋子总数。
-     */
-    private static int recoverMissedStones(android.graphics.Bitmap bmp,
-                                           float[][] corners, int[][] board,
-                                           RecognitionSettings rs) {
-        if (bmp == null) return 0;
-        final int w = bmp.getWidth(), h = bmp.getHeight();
-
-        // H:图像 (x,y) → 网格归一化 (rx,ry)
-        float[][] dst = {{0,0},{1,0},{1,1},{0,1}};
-        float[] H = Perspective.computeHomography(corners, dst);
-        if (H == null) return 0;
-        float[] Hinv = invert3x3(H);
-        if (Hinv == null) return 0;
-
-        // 一次性取整图像素,避免 getPixel JNI 开销
-        int[] pix = new int[w * h];
-        try { bmp.getPixels(pix, 0, w, 0, 0, w, h); }
-        catch (Exception e) { pix = null; }
-
-        // 估算一个"格子像素尺寸"用于决定采样半径:
-        //   TL-TR 距离 / 18 ≈ 每格像素边长
-        float cellPx = (float) Math.hypot(
-                corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]) / 18f;
-        float cellPx2 = (float) Math.hypot(
-                corners[2][0] - corners[3][0], corners[2][1] - corners[3][1]) / 18f;
-        cellPx = (cellPx + cellPx2) * 0.5f;
-        if (cellPx < 6) return 0; // 像素过低不可靠
-
-        // 预统计棋盘上的棋子数,用于决定扫描稀疏度
-        int stoneR = Math.max(4, (int) (cellPx * 0.35f));
-        int ringDist = Math.max(8, Math.round(stoneR * 2.0f));
-        // 边界安全距离:保证采样环完整落在图内,边角网格点若太贴近图像边缘则跳过
-        // (judgeStoneAt 对越界采样点会安全跳过,但样本过少时统计不可靠,宁可不补也不误补)
-        int pad = ringDist + 4;
-
-        int recovered = 0;
-        StringBuilder detailLog = new StringBuilder();
-
-        // 已落子数:若棋盘已识别足够多子(说明确实是真实棋盘、几何基本可信),
-        // 则对"孤立空位"(四周无已识别子,如整行漏检)也尝试像素验证补救,
-        // 避免某行/某列因模型整行漏检而整行消失。强边界(strongBoundary)已防误补。
-        int placed = 0;
-        for (int r = 0; r < BOARD_SIZE; r++)
-            for (int c = 0; c < BOARD_SIZE; c++)
-                if (board[r][c] != EMPTY) placed++;
-        // 已落子数达到 minPlaced(默认 12)才允许补救孤立空位(含整行漏检),
-        // 避免空盘/接近空盘误补。阈值由设置项 minPlaced 控制。
-        boolean allowLonely = placed >= rs.minPlaced;
-
-        for (int r = 0; r < BOARD_SIZE; r++) {
-            for (int c = 0; c < BOARD_SIZE; c++) {
-                if (board[r][c] != EMPTY) continue;
-
-                // 邻域条件:Manhattan ≤2 内至少 1 颗已识别棋子才尝试恢复。
-                // (边角棋子周围常不足 2 子,此前 neigh<2 的门槛导致边角漏检无法补救;
-                //  放宽到 ≥1 可在不显著增加误补的前提下补回边角漏子)
-                int neigh = 0;
-                for (int dr = -2; dr <= 2; dr++) {
-                    for (int dc = -2; dc <= 2; dc++) {
-                        if (dr == 0 && dc == 0) continue;
-                        int nr = r + dr, nc = c + dc;
-                        if (nr < 0 || nr >= BOARD_SIZE || nc < 0 || nc >= BOARD_SIZE) continue;
-                        if (Math.abs(dr) + Math.abs(dc) > 2) continue;
-                        if (board[nr][nc] != EMPTY) neigh++;
-                    }
-                }
-                // 孤立空位(neigh<1):仅当棋盘已识别足够多子时才补救,避免空盘误补
-                if (neigh < 1 && !allowLonely) continue;
-
-                // H⁻¹: 归一化网格 (c/18, r/18) → 图像 (x,y)
-                float rx = (float) c / (BOARD_SIZE - 1);
-                float ry = (float) r / (BOARD_SIZE - 1);
-                float[] imgPt = Perspective.applyHomography(Hinv, rx, ry);
-                int ix = Math.round(imgPt[0]);
-                int iy = Math.round(imgPt[1]);
-                if (ix < pad || ix >= w - pad || iy < pad || iy >= h - pad) continue;
-                // 棋盘外无效区域过滤:反投影点必须落在 4 角四边形内。
-                // 网格若外扩/偏出棋盘,该点已在棋盘外(桌面/背景),严禁在此补子
-                if (!pointInQuad(ix, iy, corners)) continue;
-
-                // 与 verifyStonesColor 同逻辑判断黑/白
-                int judged = judgeStoneAt(ix, iy, stoneR, ringDist, w, h, pix, rs);
-                if (judged == EMPTY) continue;
-
-                board[r][c] = judged;
-                recovered++;
-                if (detailLog.length() < 512) {
-                    detailLog.append(String.format(" (%d,%d)img=(%d,%d)→%s",
-                            c, r, ix, iy, judged == BLACK ? "黑" : "白"));
-                }
-            }
-        }
-        if (recovered > 0) {
-            Log.d(TAG, "漏检恢复明细:" + detailLog);
-        }
-        return recovered;
-    }
-
-    /** 给定图像位置,用"棋子中心 vs 16方向背景环"亮度对比判断此处 EMPTY/BLACK/WHITE。 */
-    private static int judgeStoneAt(int cx, int cy, int stoneR, int ringDist,
-                                    int w, int h, int[] pix,
-                                    RecognitionSettings rs) {
-        // 1) 棋子中心:内缩半径 40% 方形
-        int innerR = Math.max(2, Math.min(stoneR / 2, 5));
-        java.util.List<Float> sVals = new java.util.ArrayList<>(innerR * innerR * 4);
-        for (int y = cy - innerR; y <= cy + innerR; y++) {
-            for (int x = cx - innerR; x <= cx + innerR; x++) {
-                if (x < 0 || x >= w || y < 0 || y >= h) continue;
-                int px = pix != null ? pix[y * w + x] : 0;
-                sVals.add(lumOf(px));
-            }
-        }
-        if (sVals.size() < 9) return EMPTY;
-        float stoneLum = trimmedMean(sVals);
-
-        // 2) 背景环:16 方向,每方向 3x3 平均
-        final int NUM_DIRS = 16;
-        java.util.List<Float> bVals = new java.util.ArrayList<>(NUM_DIRS);
-        for (int k = 0; k < NUM_DIRS; k++) {
-            double ang = k * 2.0 * Math.PI / NUM_DIRS;
-            int rx = (int) Math.round(cx + Math.cos(ang) * ringDist);
-            int ry = (int) Math.round(cy + Math.sin(ang) * ringDist);
-            if (rx < 2 || rx >= w - 2 || ry < 2 || ry >= h - 2) continue;
-            float bl = 0; int bc = 0;
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    int px = pix != null ? pix[(ry + dy) * w + (rx + dx)] : 0;
-                    bl += lumOf(px); bc++;
-                }
-            }
-            if (bc > 0) bVals.add(bl / bc);
-        }
-        if (bVals.size() < 6) return EMPTY;
-        float boardLum = trimmedMean(bVals);
-        float bgStd = stdDev(bVals, boardLum);
-        // 背景环一致性拦截:16 方向亮度离散异常大 → 环已跨过棋盘边界/落在背景杂物上,
-        // "中心 vs 环"对比不可信 → 拿不准就空,防棋盘外无效区域被补子(宁漏勿误)
-        if (bgStd > 34f) return EMPTY;
-
-        // 3) 决策:阈值比 verifyStonesColor 更保守(宁漏不误检),由设置控制
-        float boundary = Math.max(rs.boundaryBase, rs.boundaryK * bgStd);
-        boundary = Math.max(boundary, rs.boundaryMin);     // 绝对最小门限(默认 26,更严)
-        boundary = Math.min(boundary, rs.boundaryMax);
-
-        float diff = stoneLum - boardLum;
-        float strongBoundary = boundary * rs.strongBoundaryFactor;
-        if (diff < -strongBoundary) return BLACK;                 // 比棋盘暗 → 黑
-        if (diff > strongBoundary) return WHITE;                 // 比棋盘亮 → 白
-        if (stoneLum < rs.absBlackLum) return BLACK;                    // 绝对黑兜底
-        if (stoneLum > rs.absWhiteLum) return WHITE;                   // 绝对白兜底
-        return EMPTY;                                       // 拿不准就空
-    }
-
-    /**
-     * 与 judgeStoneAt 同逻辑的"强信号"版本:返回 {state, confident}。
-     *   state    ∈ {EMPTY, BLACK, WHITE}
-     *   confident=1 表示判定基于"强边界"(|diff| ≥ strongBoundary)或绝对黑/白兜底,
-     *             即高置信;confident=0 表示"弱信号"(边界内但靠绝对亮度兜底)或拿不准。
-     *
-     * 全棋盘逐点复核用它区分"确定有子"与"弱信号",避免用弱信号覆盖/修正模型结果。
-     */
-    private static int[] judgeStoneConfident(int cx, int cy, int stoneR, int ringDist,
-                                             int w, int h, int[] pix,
-                                             RecognitionSettings rs) {
-        int innerR = Math.max(2, Math.min(stoneR / 2, 5));
-        java.util.List<Float> sVals = new java.util.ArrayList<>(innerR * innerR * 4);
-        for (int y = cy - innerR; y <= cy + innerR; y++) {
-            for (int x = cx - innerR; x <= cx + innerR; x++) {
-                if (x < 0 || x >= w || y < 0 || y >= h) continue;
-                int px = pix != null ? pix[y * w + x] : 0;
-                sVals.add(lumOf(px));
-            }
-        }
-        if (sVals.size() < 9) return new int[]{EMPTY, 0};
-        float stoneLum = trimmedMean(sVals);
-
-        final int NUM_DIRS = 16;
-        java.util.List<Float> bVals = new java.util.ArrayList<>(NUM_DIRS);
-        for (int k = 0; k < NUM_DIRS; k++) {
-            double ang = k * 2.0 * Math.PI / NUM_DIRS;
-            int rx = (int) Math.round(cx + Math.cos(ang) * ringDist);
-            int ry = (int) Math.round(cy + Math.sin(ang) * ringDist);
-            if (rx < 2 || rx >= w - 2 || ry < 2 || ry >= h - 2) continue;
-            float bl = 0; int bc = 0;
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    int px = pix != null ? pix[(ry + dy) * w + (rx + dx)] : 0;
-                    bl += lumOf(px); bc++;
-                }
-            }
-            if (bc > 0) bVals.add(bl / bc);
-        }
-        if (bVals.size() < 6) return new int[]{EMPTY, 0};
-        float boardLum = trimmedMean(bVals);
-        float bgStd = stdDev(bVals, boardLum);
-        // 背景环一致性拦截:环跨棋盘边界/落在背景杂物上时离散异常大,判定不可信
-        if (bgStd > 34f) return new int[]{EMPTY, 0};
-
-        float boundary = Math.max(rs.boundaryBase, rs.boundaryK * bgStd);
-        boundary = Math.max(boundary, rs.boundaryMin);
-        boundary = Math.min(boundary, rs.boundaryMax);
-
-        float diff = stoneLum - boardLum;
-        float strongBoundary = boundary * rs.strongBoundaryFactor;
-        if (diff < -strongBoundary) return new int[]{BLACK, 1};
-        if (diff > strongBoundary) return new int[]{WHITE, 1};
-        if (stoneLum < rs.absBlackLum)       return new int[]{BLACK, 1};   // 绝对黑兜底(高置信)
-        if (stoneLum > rs.absWhiteLum)      return new int[]{WHITE, 1};   // 绝对白兜底(高置信)
-        return new int[]{EMPTY, 0};                            // 拿不准就空
-    }
-
-    /**
-     * 【全棋盘逐交叉点独立复核 —— "逐格分类范式"的像素实现】
-     *
-     * 思路:在已求解的四角网格(H 矩阵)下,对 19×19 全部 361 个交叉点,在反投影回图像的
-     * 对应位置**逐个独立**判定 空/黑/白;再把"独立判定"与"检测+映射"的结果融合。
-     *
-     * 为什么能根治"少一行/四边缺失/整行漏检":
-     *   - 现有流程的识别完全依赖模型对某行/某边的检测召回;一旦模型整行没检出,
-     *     该行既无检测结果、recover 又可能因孤立被跳过 → 整行消失。
-     *   - 本模块不依赖检测召回,每一格都独立做像素判定,从机制上杜绝整行漏检。
-     *
-     * 融合规则(只增信、不乱改,避免弱信号误伤):
-     *   - board 当前为空 且 独立判定"强信号有子"(confident=1) → 补入(覆盖整行漏检/四边缺)
-     *   - board 当前有子 且 独立判定"强相反"(confident=1 且异色) → 修正(去误检)
-     *   - 其余(弱信号/一致/拿不准) → 保留模型结果,不动
-     *
-     * 仅在已识别棋子数 ≥ MIN_PLACED(确认真棋盘)时启用,空盘/无子图不触发,防误补。
-     *
-     * @return 实际改动(补入+修正)的格子数
-     */
-    private static int fullBoardReview(Bitmap bmp, float[][] corners, int[][] board,
-                                       RecognitionSettings rs) {
-        int w = bmp.getWidth(), h = bmp.getHeight();
-        if (w <= 0 || h <= 0) return 0;
-
-        // 统计已放置数,确认真棋盘才启用全棋盘复核(阈值由设置 minPlaced 控制)
-        int placed = 0;
-        for (int r = 0; r < BOARD_SIZE; r++)
-            for (int c = 0; c < BOARD_SIZE; c++)
-                if (board[r][c] != EMPTY) placed++;
-        if (placed < rs.minPlaced) return 0;
-
-        // 与 recoverMissedStones 一致:H 将"图像(x,y)"映射到"归一化网格(0..1)"
-        float[][] dst = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
-        float[] H = Perspective.computeHomography(corners, dst);
-        if (H == null) return 0;
-
-        int[] pix = new int[w * h];
-        bmp.getPixels(pix, 0, w, 0, 0, w, h);
-
-        // 计算相邻交叉点间距(像素),用于确定采样半径 stoneR 与环距 ringDist。
-        // 归一化坐标:第 c 列 = c/(N-1),第 r 行 = r/(N-1)
-        float[] p00 = Perspective.applyHomography(H, 0f, 0f);
-        float[] p10 = Perspective.applyHomography(H, 1f / (BOARD_SIZE - 1), 0f);
-        double spacing = Math.hypot(p10[0] - p00[0], p10[1] - p00[1]);
-        double stoneR = Math.max(4, spacing * 0.42);
-        double ringDist = Math.max(4, spacing * 0.60);
-
-        int changed = 0, added = 0, corrected = 0;
-        StringBuilder sb = new StringBuilder();
-        for (int r = 0; r < BOARD_SIZE; r++) {
-            for (int c = 0; c < BOARD_SIZE; c++) {
-                float rx = (float) c / (BOARD_SIZE - 1);
-                float ry = (float) r / (BOARD_SIZE - 1);
-                float[] ip = Perspective.applyHomography(H, rx, ry);
-                int cx = (int) Math.round(ip[0]);
-                int cy = (int) Math.round(ip[1]);
-                if (cx < 2 || cx >= w - 2 || cy < 2 || cy >= h - 2) continue;
-                // 棋盘外无效区域过滤:反投影点须在 4 角四边形内,防止网格外扩误补假子
-                if (!pointInQuad(cx, cy, corners)) continue;
-
-                int cur = board[r][c];
-                int[] j = judgeStoneConfident(cx, cy, (int) stoneR, (int) ringDist, w, h, pix, rs);
-                int state = j[0], conf = j[1];
-
-                if (cur == EMPTY) {
-                    if (state != EMPTY && conf == 1) {
-                        board[r][c] = state;
-                        added++; changed++;
-                        if (sb.length() < 200)
-                            sb.append(String.format(" 补[%d,%d]=%s ", r, c, state == BLACK ? "黑" : "白"));
-                    }
-                } else {
-                    if (state != EMPTY && state != cur && conf == 1) {
-                        board[r][c] = state;
-                        corrected++; changed++;
-                        if (sb.length() < 200)
-                            sb.append(String.format(" 改[%d,%d]→%s ", r, c, state == BLACK ? "黑" : "白"));
-                    }
-                }
-            }
-        }
-        if (changed > 0)
-            Log.i(TAG, "全棋盘逐点复核: 改动 " + changed + " 格 (补 " + added + ", 修正误检 " + corrected + ")"
-                    + sb);
-        return changed;
-    }
-
-    /**
-     * 点是否在凸四边形(顺时针 TL→TR→BR→BL)内部。对每条边做叉积,须全在同侧。
-     * 用于过滤"棋盘外无效区域":网格外扩时反投影点落在棋盘外,严禁在那里补子。
-     */
-    private static boolean pointInQuad(float px, float py, float[][] q) {
-        boolean neg = false, pos = false;
-        for (int i = 0; i < 4; i++) {
-            float[] a = q[i], b = q[(i + 1) % 4];
-            float cross = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
-            if (cross > 1e-6f) pos = true;
-            else if (cross < -1e-6f) neg = true;
-            if (pos && neg) return false; // 落在边的两侧 → 四边形外
-        }
-        return true;
-    }
-
-    /** 求 3×3 矩阵的逆。退化返回 null。 */
-    private static float[] invert3x3(float[] m) {
-        // m[0..8] = [a b c; d e f; g h i]
-        float a = m[0], b = m[1], c = m[2];
-        float d = m[3], e = m[4], f = m[5];
-        float g = m[6], h = m[7], i = m[8];
-        float A =  (e * i - f * h);
-        float B = -(d * i - f * g);
-        float C =  (d * h - e * g);
-        float D = -(b * i - c * h);
-        float E =  (a * i - c * g);
-        float F = -(a * h - b * g);
-        float G =  (b * f - c * e);
-        float H = -(a * f - c * d);
-        float I =  (a * e - b * d);
-        float det = a * A + b * B + c * C;
-        if (Math.abs(det) < 1e-9f) return null;
-        float invDet = 1f / det;
-        return new float[]{
-                A * invDet, D * invDet, G * invDet,
-                B * invDet, E * invDet, H * invDet,
-                C * invDet, F * invDet, I * invDet
-        };
-    }
-
-    /** 单个检测结果。 */
+/** 单个检测结果。 */
     private static final class Detection {
         final float cx, cy;
         final float w, h;  // bbox 宽高(原图坐标),用于 NMS

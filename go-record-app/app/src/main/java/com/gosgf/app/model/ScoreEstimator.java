@@ -15,7 +15,8 @@ import java.util.Set;
  */
 public class ScoreEstimator {
 
-    private static final int BOARD_SIZE = 19;
+    /** 棋盘边长：由 board.length 决定，不再写死 19（小棋盘点估算曾直接越界崩溃） */
+    private int size;
     private static final float DEFAULT_KOMI = 6.5f;
 
     public static final int EMPTY = 0;
@@ -60,10 +61,12 @@ public class ScoreEstimator {
 
     public ScoreEstimator(int[][] board) {
         this.board = board;
+        this.size = (board != null && board.length > 0) ? board.length : 19;
     }
 
     public void setBoard(int[][] board) {
         this.board = board;
+        this.size = (board != null && board.length > 0) ? board.length : 19;
         invalidateCache();
     }
 
@@ -84,8 +87,8 @@ public class ScoreEstimator {
 
     private int computeBoardHash() {
         int hash = 0;
-        for (int y = 0; y < BOARD_SIZE; y++) {
-            for (int x = 0; x < BOARD_SIZE; x++) {
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
                 hash = hash * 31 + board[y][x];
             }
         }
@@ -110,10 +113,10 @@ public class ScoreEstimator {
         cachedBlackTerritorySmall = new ArrayList<>();
         cachedWhiteTerritorySmall = new ArrayList<>();
 
-        boolean[][] visited = new boolean[BOARD_SIZE][BOARD_SIZE];
+        boolean[][] visited = new boolean[size][size];
 
-        for (int y = 0; y < BOARD_SIZE; y++) {
-            for (int x = 0; x < BOARD_SIZE; x++) {
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
                 if (board[y][x] == EMPTY && !visited[y][x]) {
                     List<GoBoard.Position> region = new ArrayList<>();
                     int owner = floodFillEmptyRegion(x, y, visited, region);
@@ -161,7 +164,7 @@ public class ScoreEstimator {
             for (int[] dir : directions) {
                 int nx = pos.x + dir[0];
                 int ny = pos.y + dir[1];
-                if (nx < 0 || nx >= BOARD_SIZE || ny < 0 || ny >= BOARD_SIZE) continue;
+                if (nx < 0 || nx >= size || ny < 0 || ny >= size) continue;
 
                 if (board[ny][nx] == EMPTY && !visited[ny][nx]) {
                     visited[ny][nx] = true;
@@ -194,7 +197,7 @@ public class ScoreEstimator {
         lastBoardHash = currentHash;
         cachedBlackPotentialPositions = new ArrayList<>();
         cachedWhitePotentialPositions = new ArrayList<>();
-        cachedPotentialStrength = new float[BOARD_SIZE][BOARD_SIZE];
+        cachedPotentialStrength = new float[size][size];
 
         // 确保围空也算过了（势力要排除已确认围空的点）
         if (cachedBlackTerritoryPositions == null) {
@@ -206,8 +209,8 @@ public class ScoreEstimator {
         if (cachedBlackTerritorySmall != null) territorySet.addAll(cachedBlackTerritorySmall);
         if (cachedWhiteTerritorySmall != null) territorySet.addAll(cachedWhiteTerritorySmall);
 
-        for (int y = 0; y < BOARD_SIZE; y++) {
-            for (int x = 0; x < BOARD_SIZE; x++) {
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
                 if (board[y][x] != EMPTY) continue;
 
                 GoBoard.Position p = new GoBoard.Position(x, y);
@@ -257,7 +260,7 @@ public class ScoreEstimator {
     public float getPotentialStrengthAt(int x, int y) {
         ensureInfluenceCalculated();
         if (cachedPotentialStrength == null) return 0;
-        if (x < 0 || x >= BOARD_SIZE || y < 0 || y >= BOARD_SIZE) return 0;
+        if (x < 0 || x >= size || y < 0 || y >= size) return 0;
         return cachedPotentialStrength[y][x];
     }
 
@@ -276,8 +279,8 @@ public class ScoreEstimator {
     public int countBlackStones() {
         if (board == null) return 0;
         int count = 0;
-        for (int y = 0; y < BOARD_SIZE; y++) {
-            for (int x = 0; x < BOARD_SIZE; x++) {
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
                 if (board[y][x] == BLACK) count++;
             }
         }
@@ -288,8 +291,8 @@ public class ScoreEstimator {
     public int countWhiteStones() {
         if (board == null) return 0;
         int count = 0;
-        for (int y = 0; y < BOARD_SIZE; y++) {
-            for (int x = 0; x < BOARD_SIZE; x++) {
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
                 if (board[y][x] == WHITE) count++;
             }
         }
@@ -356,8 +359,8 @@ public class ScoreEstimator {
         if (cachedBlackTerritorySmall != null) smallSet.addAll(cachedBlackTerritorySmall);
         if (cachedWhiteTerritorySmall != null) smallSet.addAll(cachedWhiteTerritorySmall);
 
-        for (int y = 0; y < BOARD_SIZE; y++) {
-            for (int x = 0; x < BOARD_SIZE; x++) {
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
                 if (board[y][x] != EMPTY) continue;
                 GoBoard.Position p = new GoBoard.Position(x, y);
                 if (smallSet.contains(p)) continue; // 小目块由确定围空单独绘制
@@ -444,25 +447,25 @@ public class ScoreEstimator {
         float white = Math.max(0, countWhiteStones() - autoDeadWhite) + komi;
 
         // 确定围空（完全包围的空白连通块）→ 每点记 1 目
-        boolean[] blackTerr = new boolean[BOARD_SIZE * BOARD_SIZE];
-        boolean[] whiteTerr = new boolean[BOARD_SIZE * BOARD_SIZE];
+        boolean[] blackTerr = new boolean[size * size];
+        boolean[] whiteTerr = new boolean[size * size];
         if (cachedBlackTerritoryPositions != null) {
             for (GoBoard.Position p : cachedBlackTerritoryPositions) {
-                blackTerr[p.y * BOARD_SIZE + p.x] = true;
+                blackTerr[p.y * size + p.x] = true;
                 black += 1;
             }
         }
         if (cachedWhiteTerritoryPositions != null) {
             for (GoBoard.Position p : cachedWhiteTerritoryPositions) {
-                whiteTerr[p.y * BOARD_SIZE + p.x] = true;
+                whiteTerr[p.y * size + p.x] = true;
                 white += 1;
             }
         }
 
         // 争议/边界空白点：按双方「连续势力值」归一化分配（谁近谁多）
-        for (int y = 0; y < BOARD_SIZE; y++) {
-            for (int x = 0; x < BOARD_SIZE; x++) {
-                int idx = y * BOARD_SIZE + x;
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
+                int idx = y * size + x;
                 if (blackTerr[idx] || whiteTerr[idx]) continue;   // 已确定围空不再重复计
                 if (board[y][x] != EMPTY) continue;
                 float bI = influenceValue(x, y, BLACK);
@@ -486,8 +489,8 @@ public class ScoreEstimator {
      */
     private float influenceValue(int x, int y, int player) {
         float sum = 0;
-        for (int yy = 0; yy < BOARD_SIZE; yy++) {
-            for (int xx = 0; xx < BOARD_SIZE; xx++) {
+        for (int yy = 0; yy < size; yy++) {
+            for (int xx = 0; xx < size; xx++) {
                 if (board[yy][xx] != player) continue;
                 int dx = xx - x;
                 int dy = yy - y;
@@ -582,10 +585,10 @@ public class ScoreEstimator {
     public List<GoBoard.Position> detectDeadStones(int player) {
         if (board == null) return new ArrayList<>();
         List<GoBoard.Position> deadStones = new ArrayList<>();
-        boolean[][] visited = new boolean[BOARD_SIZE][BOARD_SIZE];
+        boolean[][] visited = new boolean[size][size];
 
-        for (int y = 0; y < BOARD_SIZE; y++) {
-            for (int x = 0; x < BOARD_SIZE; x++) {
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
                 if (board[y][x] == player && !visited[y][x]) {
                     List<GoBoard.Position> group = new ArrayList<>();
                     collectGroup(x, y, player, visited, group);
@@ -599,7 +602,7 @@ public class ScoreEstimator {
     }
 
     private boolean groupHasLiberty(List<GoBoard.Position> group, int player) {
-        boolean[][] visited = new boolean[BOARD_SIZE][BOARD_SIZE];
+        boolean[][] visited = new boolean[size][size];
         for (GoBoard.Position pos : group) {
             visited[pos.y][pos.x] = true;
         }
@@ -607,7 +610,7 @@ public class ScoreEstimator {
         for (GoBoard.Position pos : group) {
             for (int[] dir : directions) {
                 int nx = pos.x + dir[0], ny = pos.y + dir[1];
-                if (nx >= 0 && nx < BOARD_SIZE && ny >= 0 && ny < BOARD_SIZE) {
+                if (nx >= 0 && nx < size && ny >= 0 && ny < size) {
                     if (!visited[ny][nx] && board[ny][nx] == EMPTY) {
                         return true;
                     }
@@ -646,10 +649,10 @@ public class ScoreEstimator {
 
     private List<GoBoard.Position> detectDeadStonesByCapture(int player) {
         List<GoBoard.Position> deadStones = new ArrayList<>();
-        boolean[][] visited = new boolean[BOARD_SIZE][BOARD_SIZE];
+        boolean[][] visited = new boolean[size][size];
 
-        for (int y = 0; y < BOARD_SIZE; y++) {
-            for (int x = 0; x < BOARD_SIZE; x++) {
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
                 if (board[y][x] == player && !visited[y][x]) {
                     List<GoBoard.Position> group = new ArrayList<>();
                     collectGroup(x, y, player, visited, group);
@@ -675,7 +678,7 @@ public class ScoreEstimator {
             GoBoard.Position pos = queue.poll();
             for (int[] dir : directions) {
                 int nx = pos.x + dir[0], ny = pos.y + dir[1];
-                if (nx < 0 || nx >= BOARD_SIZE || ny < 0 || ny >= BOARD_SIZE) continue;
+                if (nx < 0 || nx >= size || ny < 0 || ny >= size) continue;
                 if (visited[ny][nx] || board[ny][nx] != player) continue;
                 visited[ny][nx] = true;
                 group.add(new GoBoard.Position(nx, ny));
@@ -719,7 +722,7 @@ public class ScoreEstimator {
             boolean eyeLike = true;
             for (int[] d : dirs) {
                 int nx = pos.x + d[0], ny = pos.y + d[1];
-                if (nx < 0 || nx >= BOARD_SIZE || ny < 0 || ny >= BOARD_SIZE) continue;
+                if (nx < 0 || nx >= size || ny < 0 || ny >= size) continue;
                 if (board[ny][nx] != player && board[ny][nx] != EMPTY) {
                     eyeLike = false;
                     break;
@@ -730,7 +733,7 @@ public class ScoreEstimator {
             boolean okDiag = false;
             for (int i = 0; i < 4; i++) {
                 int nx = pos.x + ddx[i], ny = pos.y + ddy[i];
-                if (nx < 0 || nx >= BOARD_SIZE || ny < 0 || ny >= BOARD_SIZE) { okDiag = true; break; }
+                if (nx < 0 || nx >= size || ny < 0 || ny >= size) { okDiag = true; break; }
                 if (board[ny][nx] == player) { okDiag = true; break; }
             }
             if (okDiag) return true;
@@ -745,7 +748,7 @@ public class ScoreEstimator {
         for (GoBoard.Position pos : group) {
             for (int[] dir : directions) {
                 int nx = pos.x + dir[0], ny = pos.y + dir[1];
-                if (nx >= 0 && nx < BOARD_SIZE && ny >= 0 && ny < BOARD_SIZE) {
+                if (nx >= 0 && nx < size && ny >= 0 && ny < size) {
                     if (board[ny][nx] == EMPTY) {
                         liberties.add(new GoBoard.Position(nx, ny));
                     }
@@ -762,7 +765,7 @@ public class ScoreEstimator {
         for (GoBoard.Position pos : group) {
             for (int[] dir : directions) {
                 int nx = pos.x + dir[0], ny = pos.y + dir[1];
-                if (nx >= 0 && nx < BOARD_SIZE && ny >= 0 && ny < BOARD_SIZE) {
+                if (nx >= 0 && nx < size && ny >= 0 && ny < size) {
                     if (board[ny][nx] == opponent) {
                         opponentSet.add(new GoBoard.Position(nx, ny));
                     }
@@ -779,7 +782,7 @@ public class ScoreEstimator {
         for (GoBoard.Position pos : group) {
             for (int[] dir : directions) {
                 int nx = pos.x + dir[0], ny = pos.y + dir[1];
-                if (nx >= 0 && nx < BOARD_SIZE && ny >= 0 && ny < BOARD_SIZE) {
+                if (nx >= 0 && nx < size && ny >= 0 && ny < size) {
                     if (board[ny][nx] == EMPTY) {
                         emptySet.add(new GoBoard.Position(nx, ny));
                     }
@@ -826,8 +829,8 @@ public class ScoreEstimator {
         if (cachedWhiteTerritorySmall != null) smallSet.addAll(cachedWhiteTerritorySmall);
 
         int blackInf = 0, whiteInf = 0;
-        for (int y = 0; y < BOARD_SIZE; y++) {
-            for (int x = 0; x < BOARD_SIZE; x++) {
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
                 if (board[y][x] != EMPTY) continue;
                 GoBoard.Position p = new GoBoard.Position(x, y);
                 if (smallSet.contains(p)) continue; // 小目块已算确定目

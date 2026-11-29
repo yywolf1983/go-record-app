@@ -71,8 +71,9 @@ public class CornerAdjustActivity extends AppCompatActivity {
                 });
                 return;
             }
-            // 内存保护: 缩放到最长边 1280(角点调整显示用, 不影响识别精度)
-            int maxEdge = 1280;
+            // 内存保护: 缩放到最长边 2560。原来的 1280 会把识别分辨率封顶，
+            // 小棋子/紧贴的棋子被压糊，是识别误差的来源之一。
+            int maxEdge = 2560;
             int w = bmp.getWidth();
             int h = bmp.getHeight();
             if (Math.max(w, h) > maxEdge) {
@@ -142,8 +143,8 @@ public class CornerAdjustActivity extends AppCompatActivity {
             return null;
         }
 
-        // 缩放到最长边 1280(inSampleSize)
-        int maxEdge = 1280;
+        // 缩放到最长边 2560(inSampleSize)，与 MainActivity.loadBitmapFromUri 上限保持一致
+        int maxEdge = 2560;
         int sample = 1;
         while (opts.outWidth / sample > maxEdge || opts.outHeight / sample > maxEdge) {
             sample *= 2;

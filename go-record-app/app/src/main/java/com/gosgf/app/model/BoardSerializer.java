@@ -93,7 +93,8 @@ public class BoardSerializer {
     // 错误切开。因此 | ; , 都转成不含竖线/分号的占位（\V \S \C）。
     static String escapeString(String str) {
         if (str == null) return "";
-        return str.replace("\\", "\\\\")
+        // 反斜杠先转成 \B，读取时必须最后还原，否则 \C/\S/\V 与字面反斜杠会互相串扰
+        return str.replace("\\", "\\B")
                   .replace("|", "\\V")
                   .replace(";", "\\S")
                   .replace(",", "\\C");
@@ -101,10 +102,10 @@ public class BoardSerializer {
 
     static String unescapeString(String str) {
         if (str == null) return "";
-        return str.replace("\\C", ",")
+        return str.replace("\\V", "|")
                   .replace("\\S", ";")
-                  .replace("\\V", "|")
-                  .replace("\\\\", "\\");
+                  .replace("\\C", ",")
+                  .replace("\\B", "\\");
     }
 
     /**
@@ -172,12 +173,16 @@ public class BoardSerializer {
 
             // 棋盘状态
             String boardStr = parts[offset];
-            if (boardStr.length() == size * size) {
-                for (int y = 0; y < size; y++) {
-                    for (int x = 0; x < size; x++) {
-                        int idx = y * size + x;
-                        result.board[y][x] = Character.getNumericValue(boardStr.charAt(idx));
-                    }
+            if (boardStr.length() != size * size) {
+                // 截断/损坏的存档：直接判失败，避免界面显示成“空盘”却提示恢复成功
+                return result;
+            }
+            for (int y = 0; y < size; y++) {
+                for (int x = 0; x < size; x++) {
+                    int idx = y * size + x;
+                    int v = Character.getNumericValue(boardStr.charAt(idx));
+                    if (v < 0 || v > 2) return result;
+                    result.board[y][x] = v;
                 }
             }
 
@@ -259,7 +264,10 @@ public class BoardSerializer {
             result.success = true;
 
         } catch (Exception e) {
-            android.util.Log.e("BoardSerializer", "deserialize failed", e);
+            // 单测（非 Android 运行时）里 android.util.Log 是未实现的桩，需容错
+            try {
+                android.util.Log.e("BoardSerializer", "deserialize failed", e);
+            } catch (RuntimeException ignored) { }
             result.success = false;
         }
 

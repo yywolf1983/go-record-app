@@ -69,7 +69,7 @@ public class SGFParser {
             }
             // 解析树结构
             // parseTree的第一个节点将作为root本身解析
-            index = parseTree(sgfContent, index, root, true);
+            index = parseTree(sgfContent, index, root, true, 0);
         } else {
             throw new SGFParseException("Invalid SGF format: missing opening '('");
         }
@@ -77,7 +77,14 @@ public class SGFParser {
         return root;
     }
     
-    private static int parseTree(String content, int index, Node parent, boolean isRoot) throws SGFParseException {
+    private static final int MAX_TREE_DEPTH = 500;
+
+    private static int parseTree(String content, int index, Node parent, boolean isRoot, int depth)
+            throws SGFParseException {
+        // 递归深度上限：防止恶意/损坏的深层 SGF 触发 StackOverflowError（Error 不被 catch(Exception) 捕获）
+        if (depth > MAX_TREE_DEPTH) {
+            throw new SGFParseException("SGF 嵌套层数超过上限 " + MAX_TREE_DEPTH);
+        }
         // 解析游戏树：GameTree = "(" Sequence { GameTree } ")"
         // Sequence = Node { Node }
         // 子游戏树从序列的最后一个节点开始
@@ -128,7 +135,7 @@ public class SGFParser {
 
 
                 // 递归解析子游戏树（不是root）
-                index = parseTree(content, index, branchParent, false);
+                index = parseTree(content, index, branchParent, false, depth + 1);
 
             } else if (c == ')') {
                 // 结束当前游戏树
@@ -246,21 +253,29 @@ public class SGFParser {
     }
     
     // 辅助方法：解析顶点坐标
+    /** 默认按 19 路上限解析（历史行为，供既有 API 与单测保持兼容） */
     public static int[] parseVertex(String vertex) {
+        return parseVertex(vertex, 19);
+    }
+
+    /**
+     * 按棋盘尺寸解析顶点。SGF 用 a.. 表示列，超过 19 路需要放开原 19 上限。
+     */
+    public static int[] parseVertex(String vertex, int size) {
         if (vertex == null || vertex.length() < 2) {
             return new int[]{-1, -1};
         }
+        int limit = Math.max(2, Math.min(size, 52));
         
         // 处理大小写字母（SGF规范要求大小写不敏感）
         char xChar = Character.toLowerCase(vertex.charAt(0));
         char yChar = Character.toLowerCase(vertex.charAt(1));
         
-        // SGF规范：顶点坐标使用a-s表示1-19
         int x = xChar - 'a';
         int y = yChar - 'a';
-        
+
         // 验证坐标范围
-        if (x < 0 || y < 0 || x >= 19 || y >= 19) {
+        if (x < 0 || y < 0 || x >= limit || y >= limit) {
             return new int[]{-1, -1};
         }
         
@@ -268,8 +283,14 @@ public class SGFParser {
     }
     
     // 辅助方法：生成顶点坐标
+    /** 默认 19 路生成（历史行为） */
     public static String generateVertex(int x, int y) {
-        if (x < 0 || y < 0 || x >= 19 || y >= 19) {
+        return generateVertex(x, y, 19);
+    }
+
+    public static String generateVertex(int x, int y, int size) {
+        int limit = Math.max(2, Math.min(size, 52));
+        if (x < 0 || y < 0 || x >= limit || y >= limit) {
             return "";
         }
         
@@ -281,6 +302,10 @@ public class SGFParser {
     
     // 辅助方法：解析压缩的顶点列表
     public static List<int[]> parseCompressedVertices(String input) {
+        return parseCompressedVertices(input, 19);
+    }
+
+    public static List<int[]> parseCompressedVertices(String input, int size) {
         List<int[]> vertices = new ArrayList<>();
         if (input == null || input.isEmpty()) {
             return vertices;
@@ -299,8 +324,8 @@ public class SGFParser {
             if (i + 4 <= input.length() && input.charAt(i + 2) == ':') {
                 String start = input.substring(i, i + 2);
                 String end = input.substring(i + 3, i + 5);
-                int[] startCoord = parseVertex(start);
-                int[] endCoord = parseVertex(end);
+                int[] startCoord = parseVertex(start, size);
+                int[] endCoord = parseVertex(end, size);
                 
                 if (startCoord[0] != -1 && endCoord[0] != -1) {
                     for (int x = Math.min(startCoord[0], endCoord[0]); x <= Math.max(startCoord[0], endCoord[0]); x++) {
@@ -313,7 +338,7 @@ public class SGFParser {
             } else if (i + 1 < input.length()) {
                 // 单个顶点，如 "aa"
                 String vertex = input.substring(i, i + 2);
-                int[] coord = parseVertex(vertex);
+                int[] coord = parseVertex(vertex, size);
                 if (coord[0] != -1) {
                     vertices.add(coord);
                 }

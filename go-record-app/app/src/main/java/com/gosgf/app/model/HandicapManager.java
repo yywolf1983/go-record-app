@@ -12,19 +12,7 @@ public class HandicapManager {
     private static final int MIN_HANDICAP = 1;
     private static final int MAX_HANDICAP = 9;
 
-    // 标准星位布局，按下标=让子数（1~9）存放坐标 [x, y]
-    private static final int[][][] HANDICAP_LAYOUT = {
-            null,                                                       // 0（占位，不使用）
-            {{9, 9}},                                                  // 1 子：天元
-            {{3, 3}, {15, 15}},                                        // 2 子
-            {{3, 3}, {15, 15}, {3, 15}},                               // 3 子
-            {{3, 3}, {15, 15}, {3, 15}, {15, 3}},                      // 4 子
-            {{3, 3}, {15, 15}, {3, 15}, {15, 3}, {9, 9}},              // 5 子
-            {{3, 3}, {15, 15}, {3, 15}, {15, 3}, {3, 9}, {15, 9}},    // 6 子
-            {{3, 3}, {15, 15}, {3, 15}, {15, 3}, {3, 9}, {15, 9}, {9, 9}}, // 7 子
-            {{3, 3}, {15, 15}, {3, 15}, {15, 3}, {3, 9}, {15, 9}, {9, 3}, {9, 15}}, // 8 子
-            {{3, 3}, {15, 15}, {3, 15}, {15, 3}, {3, 9}, {15, 9}, {9, 3}, {9, 15}, {9, 9}} // 9 子
-    };
+    // 星位不再固定 19 路坐标：按棋盘尺寸计算边距与中线位置（19 路结果与旧表完全一致）
 
     private int[][] board;
     private int handicap;
@@ -45,7 +33,8 @@ public class HandicapManager {
         }
         handicap = handicapCount;
         clearHandicapStones();
-        List<GoBoard.Position> positions = getHandicapPositions(handicapCount);
+        int size = (board != null && board.length > 0) ? board.length : 19;
+        List<GoBoard.Position> positions = getHandicapPositions(handicapCount, size);
         for (GoBoard.Position pos : positions) {
             addBlackHandicapStone(pos.x, pos.y);
         }
@@ -54,12 +43,55 @@ public class HandicapManager {
     /**
      * 让子棋位置计算（星位点），由静态布局表查表得出
      */
+    /** 默认 19 路（兼容旧调用） */
     public static List<GoBoard.Position> getHandicapPositions(int handicapCount) {
+        return getHandicapPositions(handicapCount, 19);
+    }
+
+    /**
+     * 按棋盘尺寸计算让子星位：
+     * 边距 19/13 路取 3、11 路以上取 2、更小取 1；中线取 size/2。
+     * 19 路结果与原写死的星位表一致（3/15/9）。
+     */
+    public static List<GoBoard.Position> getHandicapPositions(int handicapCount, int size) {
         List<GoBoard.Position> positions = new ArrayList<>();
-        if (handicapCount >= MIN_HANDICAP && handicapCount <= MAX_HANDICAP) {
-            for (int[] p : HANDICAP_LAYOUT[handicapCount]) {
-                positions.add(new GoBoard.Position(p[0], p[1]));
-            }
+        if (handicapCount < MIN_HANDICAP || handicapCount > MAX_HANDICAP || size < 5) {
+            return positions;
+        }
+        int margin = (size >= 13) ? 3 : (size >= 11 ? 2 : 1);
+        int center = size / 2;
+        int far = size - 1 - margin;
+        GoBoard.Position tl = new GoBoard.Position(margin, margin);
+        GoBoard.Position tr = new GoBoard.Position(far, margin);
+        GoBoard.Position bl = new GoBoard.Position(margin, far);
+        GoBoard.Position br = new GoBoard.Position(far, far);
+        GoBoard.Position mid = new GoBoard.Position(center, center);
+        GoBoard.Position leftMid = new GoBoard.Position(margin, center);
+        GoBoard.Position rightMid = new GoBoard.Position(far, center);
+        GoBoard.Position topMid = new GoBoard.Position(center, margin);
+        GoBoard.Position bottomMid = new GoBoard.Position(center, far);
+        switch (handicapCount) {
+            case 1: positions.add(mid); break;
+            case 2: positions.add(tl); positions.add(br); break;
+            case 3: positions.add(tl); positions.add(br); positions.add(bl); break;
+            case 4: positions.add(tl); positions.add(br); positions.add(bl); positions.add(tr); break;
+            case 5:
+                positions.add(tl); positions.add(br); positions.add(bl); positions.add(tr);
+                positions.add(mid); break;
+            case 6:
+                positions.add(tl); positions.add(br); positions.add(bl); positions.add(tr);
+                positions.add(leftMid); positions.add(rightMid); break;
+            case 7:
+                positions.add(tl); positions.add(br); positions.add(bl); positions.add(tr);
+                positions.add(leftMid); positions.add(rightMid); positions.add(mid); break;
+            case 8:
+                positions.add(tl); positions.add(br); positions.add(bl); positions.add(tr);
+                positions.add(leftMid); positions.add(rightMid);
+                positions.add(topMid); positions.add(bottomMid); break;
+            default:
+                positions.add(tl); positions.add(br); positions.add(bl); positions.add(tr);
+                positions.add(leftMid); positions.add(rightMid);
+                positions.add(topMid); positions.add(bottomMid); positions.add(mid); break;
         }
         return positions;
     }

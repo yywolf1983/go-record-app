@@ -195,16 +195,18 @@ public class GameTree {
      * @return 是否成功
      */
     public boolean goToStep(int stepIndex) {
-        if (root == null) return false;
+        if (root == null || stepIndex < 0) return false;
         List<Integer> branchPath = getBranchPath();
-        currentNode = root;
+        // 先在局部变量上走完，成功后再提交，避免失败时把光标留在中途节点
+        GoBoard.SGFNode node = root;
         for (int i = 0; i < stepIndex; i++) {
             int childIdx = (i < branchPath.size()) ? branchPath.get(i) : 0;
-            if (currentNode.children.isEmpty() || childIdx >= currentNode.children.size()) {
+            if (node.children.isEmpty() || childIdx >= node.children.size()) {
                 return false;
             }
-            currentNode = currentNode.children.get(childIdx);
+            node = node.children.get(childIdx);
         }
+        currentNode = node;
         return true;
     }
 
@@ -285,17 +287,21 @@ public class GameTree {
     public boolean deleteBranch(GoBoard.Move branchMove) {
         if (root == null || currentNode == null) return false;
 
-        DeleteResult result = findNodeAndParent(null, root, branchMove);
-        if (result == null || result.parent == null) return false;
-
-        GoBoard.SGFNode parentNode = result.parent;
-        GoBoard.SGFNode targetNode = result.node;
-
-        if (targetNode == currentNode || isAncestorOf(targetNode)) {
-            currentNode = parentNode;
+        // 只允许删除「当前节点的直接子分支」。此前从 root 全树 DFS 按坐标匹配，
+        // 主线与变着出现同一坐标时会删掉整段主线，且不可撤销。
+        GoBoard.SGFNode targetNode = null;
+        for (GoBoard.SGFNode child : currentNode.children) {
+            if (child.move != null
+                    && child.move.x == branchMove.x
+                    && child.move.y == branchMove.y
+                    && child.move.player == branchMove.player) {
+                targetNode = child;
+                break;
+            }
         }
-
-        parentNode.children.remove(targetNode);
+        if (targetNode == null) return false;
+        currentNode.children.remove(targetNode);
+        targetNode.parent = null;
         return true;
     }
 

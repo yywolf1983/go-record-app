@@ -109,6 +109,8 @@ import java.util.concurrent.atomic.AtomicInteger;
     private AlertDialog lastEstimateDialog = null;
     private TextView lastEstimateLeadView = null;
     private final Handler scoreEstimateHandler = new Handler(Looper.getMainLooper());
+    // 拍照识别令牌：Activity 销毁/用户取消后，过期结果不得再回写 UI
+    private int scanToken = 0;
 
     // 最近一次引擎分析结果（以引擎计算、相对“当前行棋方”为准）
     private double lastWinrate = -1;   // <0 表示尚无结果
@@ -393,17 +395,24 @@ import java.util.concurrent.atomic.AtomicInteger;
             // KataGoEngine 内部已用 NATIVE_LOCK 保证 close 不与 analyze 并发崩溃。
             vsToken++;
             aiThinking = false;
-            stopAnalysisAndWait();
             clearEngineOwner();
-            if (katagoEngine != null) katagoEngine.closeEngine();
-            katagoEngine = null;
-            enginePrepared = false;
-            // 若分析已开启，立即用新模型重分析
-            if (liveAnalysis) runAnalysis();
-            // 刷新设置页上的路径显示
-            if (modelPathText != null) {
-                modelPathText.setText(dest.getName());
-            }
+            // closeEngine 要等 native 分析锁（最长 30s），必须离开 UI 线程，否则 ANR
+            final String newModelName = dest.getName();
+            new Thread(() -> {
+                stopAnalysisAndWait();
+                if (katagoEngine != null) katagoEngine.closeEngine();
+                katagoEngine = null;
+                enginePrepared = false;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    // 若分析已开启，立即用新模型重分析
+                    if (liveAnalysis) runAnalysis();
+                    // 刷新设置页上的路径显示
+                    if (modelPathText != null) {
+                        modelPathText.setText(newModelName);
+                    }
+                });
+            }, "EngineReload").start();
         } catch (Exception e) {
             Log_e("导入模型失败", e);
             Toast.makeText(this, "导入模型失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -721,6 +730,19 @@ import java.util.concurrent.atomic.AtomicInteger;
     }
 
     /** 停止动画，恢复静态绿色按钮（必须在主线程执行，因涉及 View 动画） */
+    /** 等引擎空闲后再启动分析：每 150ms 重试，最多约 3 秒；全程不阻塞 UI 线程 */
+    private void scheduleAnalysisWhenIdle(final int attempt) {
+        scoreEstimateHandler.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (!liveAnalysis) return;
+            if (engineBusy) {
+                if (attempt < 20) scheduleAnalysisWhenIdle(attempt + 1);
+                return;
+            }
+            runAnalysis();
+        }, 150);
+    }
+
     private void stopLiveAnim() {
         liveTextHandler.removeCallbacks(liveTextRunnable);
         liveTextRunnable = null;
@@ -1084,9 +1106,11 @@ import java.util.concurrent.atomic.AtomicInteger;
             // 导致旧提示被 stopLiveAnim 清掉后再也不出现。这里先等待旧分析结束
             // （其 finally 因 token 不匹配不会重绘旧局面），再启动新的分析，提示即可连续显示。
             if (engineBusy) {
-                stopAnalysisAndWait();
+                // 不阻塞 UI：旧分析结束后再重试启动新分析（原先 join(3s) 在 UI 线程 → ANR）
+                scheduleAnalysisWhenIdle(0);
+            } else {
+                runAnalysis();
             }
-            runAnalysis();
         } else {
             cancelLiveAnalysis();
         }
@@ -1226,20 +1250,7 @@ import java.util.concurrent.atomic.AtomicInteger;
             .show();
     }
 
-    /** 兼容老调用入口:直接弹出拍照/相册选项(已不再被 btnScan 触发,保留供其他调用)。 */
-    private void onScanClick() {
-        String[] options = {getString(R.string.scan_camera), getString(R.string.scan_gallery)};
-        new AlertDialog.Builder(this)
-            .setTitle(R.string.scan_board)
-            .setItems(options, (dialog, which) -> {
-                android.util.Log.i(TAG, "选择来源: " + (which == 0 ? "camera" : "gallery"));
-                if (which == 0) startCameraCapture();
-                else startGalleryPick();
-            })
-            .show();
-    }
-
-    /** 调起相机拍照（需先取得 CAMERA 权限）。 */
+/** 调起相机拍照（需先取得 CAMERA 权限）。 */
     private void startCameraCapture() {
         if (android.os.Build.VERSION.SDK_INT >= 23
                 && checkSelfPermission(android.Manifest.permission.CAMERA)
@@ -1410,18 +1421,21 @@ import java.util.concurrent.atomic.AtomicInteger;
     }
 
     /** 用调整后的四角识别(后续识别流程不变, 走 recognizeWithCorners) */
-    private void runRecognitionWithCorners(android.net.Uri uri, float[][] corners) {
+    private void runRecognitionWithCorners(final android.net.Uri uri, final float[][] corners) {
         Log.i(TAG, "runRecognitionWithCorners: uri=" + uri);
+        final int scanTok = ++scanToken;
         mokuProgressDialog = new AlertDialog.Builder(this)
                 .setTitle(R.string.scan_board)
                 .setMessage(R.string.scan_recognizing)
-                .setCancelable(false)
+                .setCancelable(true)
+                .setNegativeButton("取消", (d, w) -> scanToken++)
                 .show();
         new Thread(() -> {
             Exception err = null;
             com.gosgf.app.util.MokuRecognizer.RecognitionResult result = null;
+            android.graphics.Bitmap bmp = null;
             try {
-                android.graphics.Bitmap bmp = loadBitmapFromUri(uri);
+                bmp = loadBitmapFromUri(uri);
                 Log.i(TAG, "loadBitmapFromUri → " + (bmp == null ? "null" :
                         (bmp.getWidth() + "x" + bmp.getHeight())));
                 if (bmp == null) throw new java.io.IOException("无法读取图片");
@@ -1438,10 +1452,20 @@ import java.util.concurrent.atomic.AtomicInteger;
                 err = e;
                 Log.e(TAG, "识别异常(四角): " + e.getClass().getSimpleName()
                         + ": " + e.getMessage(), e);
+            } finally {
+                if (bmp != null && !bmp.isRecycled()) bmp.recycle();
             }
             final com.gosgf.app.util.MokuRecognizer.RecognitionResult r = result;
             final Exception finalErr = err;
             runOnUiThread(() -> {
+                // 已取消 / 已被新一次识别取代 / Activity 已销毁：丢弃本次结果
+                if (scanTok != scanToken) return;
+                if (isFinishing() || isDestroyed()) return;
+                // 角点界面生成的临时图用完即删，避免 cache 目录无限增长
+                if (uri != null && "file".equals(uri.getScheme())
+                        && uri.getPath() != null && uri.getPath().contains("corner_adjusted_")) {
+                    new java.io.File(uri.getPath()).delete();
+                }
                 if (mokuProgressDialog != null) {
                     mokuProgressDialog.dismiss();
                     mokuProgressDialog = null;
@@ -1573,40 +1597,95 @@ import java.util.concurrent.atomic.AtomicInteger;
             Toast.makeText(this, R.string.scan_only_19, Toast.LENGTH_LONG).show();
             return;
         }
-        // 直接写入棋盘（用户已在识别前手动裁剪,无需再确认）
-        applyRecognitionToBoard(r);
+        int blackCount = 0;
+        int whiteCount = 0;
+        for (int[] row : r.board) {
+            if (row == null) continue;
+            for (int v : row) {
+                if (v == com.gosgf.app.util.MokuRecognizer.BLACK) blackCount++;
+                else if (v == com.gosgf.app.util.MokuRecognizer.WHITE) whiteCount++;
+            }
+        }
+        if (blackCount + whiteCount == 0) {
+            // 空盘（识别失败/拍错图/四角标错）绝不能覆盖当前棋谱：曾出现"识别完成 0 子"
+            // 把用户正在记录的棋谱直接清空、且 onPause 已持久化、无法恢复的事故。
+            String reason = (r.message != null && !r.message.isEmpty())
+                    ? r.message : "未识别到任何棋子";
+            Toast.makeText(this, reason + "；已保留当前棋谱", Toast.LENGTH_LONG).show();
+            return;
+        }
+        // 写入前备份当前棋谱，覆盖动作由此变得可恢复
+        final String backupPath = backupCurrentGame("before_scan");
+        new AlertDialog.Builder(this)
+                .setTitle("应用识别结果")
+                .setMessage("识别到 黑" + blackCount + " 白" + whiteCount + " 子。\n\n"
+                        + "应用后将覆盖当前棋谱并进入摆子模式核对。"
+                        + (backupPath != null ? "\n原棋谱已备份到应用私有目录。" : ""))
+                .setNegativeButton("取消", null)
+                .setPositiveButton("覆盖并应用", (d, w) -> applyRecognitionToBoard(r))
+                .show();
+    }
+
+    /** 把当前棋谱备份到私有目录，返回备份文件绝对路径（失败返回 null）。 */
+    private String backupCurrentGame(String tag) {
+        try {
+            java.io.File dir = new java.io.File(getFilesDir(), "backup");
+            if (!dir.exists() && !dir.mkdirs()) return null;
+            java.io.File f = new java.io.File(dir, tag + ".sgf");
+            String sgf = SGFConverter.convertBoardToSGFString(board);
+            try (java.io.OutputStream os = new java.io.FileOutputStream(f);
+                 java.io.OutputStreamWriter w =
+                         new java.io.OutputStreamWriter(os, java.nio.charset.StandardCharsets.UTF_8)) {
+                w.write(sgf);
+            }
+            return f.getAbsolutePath();
+        } catch (Exception e) {
+            Log_e("备份棋谱失败", e);
+            return null;
+        }
     }
 
     /** 实际把识别矩阵写入棋盘（后台线程执行）。 */
     private void applyRecognitionToBoard(
-            com.gosgf.app.util.MokuRecognizer.RecognitionResult r) {
+            final com.gosgf.app.util.MokuRecognizer.RecognitionResult r) {
         Toast.makeText(this, r.message, Toast.LENGTH_LONG).show();
+        final float savedKomi = board.getKomi();
+        final int savedSize = board.getBoardSize();
         new Thread(() -> {
-            board.newGame();
-            board.clearHandicapStones();
-            for (int row = 0; row < r.board.length; row++) {
-                for (int col = 0; col < r.board[row].length; col++) {
-                    int v = r.board[row][col];
-                    if (v == com.gosgf.app.util.MokuRecognizer.BLACK) {
-                        board.addBlackHandicapStone(col, row);
-                    } else if (v == com.gosgf.app.util.MokuRecognizer.WHITE) {
-                        board.addWhiteHandicapStone(col, row);
+            final int[] counts = new int[3]; // black, white, dead
+            final String[] errHolder = new String[1];
+            try {
+                board.newGame(savedSize);
+                board.setKomi(savedKomi);   // newGame 会重建估算器，komi 必须显式保留
+                board.clearHandicapStones();
+                for (int row = 0; row < r.board.length; row++) {
+                    for (int col = 0; col < r.board[row].length; col++) {
+                        int v = r.board[row][col];
+                        if (v == com.gosgf.app.util.MokuRecognizer.BLACK) {
+                            board.addBlackHandicapStone(col, row);
+                        } else if (v == com.gosgf.app.util.MokuRecognizer.WHITE) {
+                            board.addWhiteHandicapStone(col, row);
+                        }
                     }
                 }
+                board.applyHandicapStones();
+                counts[2] = board.cleanupDeadStonesAfterSetup();
+                board.setHandicap(0);
+                counts[0] = board.getBlackHandicapStones().size();
+                counts[1] = board.getWhiteHandicapStones().size();
+            } catch (RuntimeException e) {
+                errHolder[0] = e.toString();
             }
-            board.applyHandicapStones();
-            int deadCount = board.cleanupDeadStonesAfterSetup();
-            board.setHandicap(0);
-            // 统计黑白数量(用于提示)
-            int blackCount = board.getBlackHandicapStones().size();
-            int whiteCount = board.getWhiteHandicapStones().size();
-            int total = blackCount + whiteCount;
-            String deadInfo = deadCount > 0 ? "，已自动提" + deadCount + "死子" : "";
-            String summaryMsg = "识别完成: 黑" + blackCount + " 白" + whiteCount
-                    + " 共" + total + "子" + deadInfo + ",进入摆子模式可调整";
-            // 识别完成后进入摆子模式,让用户在摆子模式中修正识别偏差,
-            // 用户调整完成后点击"完成"按钮,会触发原 onPlace 完成路径弹出"选择下一步"对话框
             new Handler(Looper.getMainLooper()).post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (errHolder[0] != null) {
+                    Toast.makeText(this, "应用识别结果失败：" + errHolder[0], Toast.LENGTH_LONG).show();
+                    return;
+                }
+                int deadCount = counts[2];
+                String deadInfo = deadCount > 0 ? "，已自动提" + deadCount + "死子" : "";
+                String summaryMsg = "识别完成: 黑" + counts[0] + " 白" + counts[1]
+                        + " 共" + (counts[0] + counts[1]) + "子" + deadInfo + ",进入摆子模式可调整";
                 boardView.refresh();
                 updateCommentDisplay();
                 Toast.makeText(this, summaryMsg, Toast.LENGTH_LONG).show();
@@ -1652,11 +1731,7 @@ import java.util.concurrent.atomic.AtomicInteger;
         saveFileLauncher.launch(intent);
     }
     
-    private void onSettings() {
-        // 打开设置界面（暂未实现）
-    }
-
-    private void onShowNumbers() {
+private void onShowNumbers() {
         boardView.toggleMoveNumbers();
     }
 
@@ -2025,17 +2100,14 @@ import java.util.concurrent.atomic.AtomicInteger;
         }
     }
 
-    /**
-     * 将棋盘坐标(x,y)转换为标准SGF坐标（如D4）
-     * x: 0-18 -> A-T (跳过I)
-     * y: 0-18 -> 1-19
-     */
+    /** 将棋盘坐标(x,y)转换为显示坐标（如D4）；按实际路数生成字母表，跳过 I */
     private String convertToCoordinate(int x, int y) {
-        String[] letters = {"A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T"};
-        if (x < 0 || x >= 19 || y < 0 || y >= 19) {
+        int size = (board != null) ? board.getBoardSize() : 19;
+        if (x < 0 || x >= size || y < 0 || y >= size) {
             return "?";
         }
-        return letters[x] + (y + 1);
+        int col = (x >= 8) ? x + 1 : x;
+        return String.valueOf((char) ('A' + col)) + (y + 1);
     }
 
     private void onComment() {
@@ -2119,14 +2191,7 @@ import java.util.concurrent.atomic.AtomicInteger;
             .show();
     }
     
-    private void onUndo() {
-        boardView.setTerritoryMode(false);
-        board.undo();
-        boardView.refresh();
-        updateCommentDisplay();
-    }
-
-    private void onDeleteBranch() {
+private void onDeleteBranch() {
         try {
             // 获取当前位置的分支
             List<Move> branchMoves = board.getBranchMoves();
@@ -2317,121 +2382,114 @@ import java.util.concurrent.atomic.AtomicInteger;
         }, 1800);
     }
 
-    private void loadFile(Uri uri) {
-        // 显示文件路径
-        String filePath = uri.toString();
-        String fileName = uri.getLastPathSegment();
-        
-        // 检查权限
-        InputStream inputStream = null;
-        BufferedReader reader = null;
-        try {
-            // 尝试打开文件
+    private void loadFile(final Uri uri) {
+        if (uri == null) return;
+        Toast.makeText(this, "正在加载棋谱…", Toast.LENGTH_SHORT).show();
+        // 读写与解析全部放后台线程：大棋谱在主线程 StringBuilder 拼接会 ANR
+        new Thread(() -> {
+            String error = null;
+            String content = null;
             try {
-                inputStream = getContentResolver().openInputStream(uri);
+                byte[] raw = readUriBytes(uri, 8 * 1024 * 1024);
+                if (raw == null || raw.length == 0) throw new IOException("文件为空或无法打开");
+                content = new String(raw, detectSgfCharset(raw));
             } catch (Exception e) {
-                Toast.makeText(this, "无法打开文件：" + e.getMessage(), Toast.LENGTH_LONG).show();
-                e.printStackTrace();
-                return;
+                error = e.getMessage();
             }
-            
-            if (inputStream == null) {
-                Toast.makeText(this, "无法打开文件：输入流为空", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            
-            // 尝试使用UTF-8编码读取文件
-            try {
-                reader = new BufferedReader(new InputStreamReader(inputStream, "UTF-8"));
-            } catch (Exception e) {
-                Toast.makeText(this, "无法创建读取器：" + e.getMessage(), Toast.LENGTH_LONG).show();
-                e.printStackTrace();
-                return;
-            }
-            
-            StringBuilder stringBuilder = new StringBuilder();
-            String line;
-            int lineCount = 0;
-            long fileSize = 0;
-            
-            try {
-                while ((line = reader.readLine()) != null) {
-                    stringBuilder.append(line);
-                    stringBuilder.append('\n'); // 保留换行符
-                    lineCount++;
-                    fileSize += line.length() + 1; // 加上换行符
+            final String sgfContent = content;
+            final String loadError = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (loadError != null || sgfContent == null) {
+                    Toast.makeText(this, "加载失败：" + loadError, Toast.LENGTH_LONG).show();
+                    return;
                 }
-            } catch (Exception e) {
-                Toast.makeText(this, "读取文件时出错：" + e.getMessage(), Toast.LENGTH_LONG).show();
-                e.printStackTrace();
-                return;
-            }
-            
-            String sgfContent = stringBuilder.toString();
-            if (sgfContent.isEmpty()) {
-                Toast.makeText(this, "无法打开文件：文件为空", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            
-            // 调试：打印SGF内容的前100个字符
-            System.out.println("=== SGF 内容 ===");
-            System.out.println("长度: " + sgfContent.length());
-            System.out.println("前100字符: " + (sgfContent.length() > 100 ? sgfContent.substring(0, 100) : sgfContent));
-            System.out.println("===============");
-            
-            // 解析SGF文件
-            try {
-                SGFConverter.loadBoardFromSGFString(board, sgfContent);
+                try {
+                    SGFConverter.loadBoardFromSGFString(board, sgfContent);
+                    boardView.refresh();
+                    updateCommentDisplay();
+                    Toast.makeText(this, "棋谱已加载", Toast.LENGTH_SHORT).show();
+                } catch (SGFParser.SGFParseException e) {
+                    Toast.makeText(this, "无法解析SGF文件：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                } catch (StackOverflowError e) {
+                    Toast.makeText(this, "SGF 变着嵌套过深，已中止解析", Toast.LENGTH_LONG).show();
+                } catch (Exception e) {
+                    Toast.makeText(this, "解析SGF文件时出错：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "LoadSGF").start();
+    }
 
-                boardView.refresh();
-                updateCommentDisplay();
-            } catch (SGFParser.SGFParseException e) {
-                e.printStackTrace();
-                Toast.makeText(this, "无法解析SGF文件：" + e.getMessage(), Toast.LENGTH_LONG).show();
-            } catch (Exception e) {
-                e.printStackTrace();
-                Toast.makeText(this, "解析SGF文件时出错：" + e.getMessage(), Toast.LENGTH_LONG).show();
-                // 显示堆栈跟踪信息
-                StringBuilder errorMsg = new StringBuilder();
-                for (StackTraceElement element : e.getStackTrace()) {
-                    errorMsg.append(element.toString()).append("\n");
+    /** 读取 URI 全部字节，超过上限直接拒绝（避免大文件 OOM/ANR） */
+    private byte[] readUriBytes(Uri uri, int maxBytes) throws IOException {
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("无法打开文件");
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > maxBytes) {
+                    throw new IOException("文件过大（上限 " + (maxBytes / 1024 / 1024) + "MB）");
                 }
-                System.out.println("Error Stack Trace: " + errorMsg.toString());
+                bos.write(buf, 0, n);
             }
-        } catch (Exception e) {
-            e.printStackTrace();
-            Toast.makeText(this, "加载失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
-        } finally {
-            // 确保关闭所有流
-            try {
-                if (reader != null) {
-                    reader.close();
-                }
-                if (inputStream != null) {
-                    inputStream.close();
-                }
-            } catch (IOException e) {
-                e.printStackTrace();
-            }
+            return bos.toByteArray();
         }
     }
-    
-    private void saveFile(Uri uri) {
+
+    /**
+     * 判断 SGF 编码：优先 CA[...] 声明；无声明时先按 UTF-8 严格解码，
+     * 失败再回退 GB18030（老棋谱常见 GBK/GB2312）。此前硬编码 UTF-8 会乱码。
+     */
+    private String detectSgfCharset(byte[] raw) {
+        String ascii = new String(raw, 0, Math.min(raw.length, 2048),
+                java.nio.charset.StandardCharsets.ISO_8859_1);
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("CA\\[([A-Za-z0-9_\\-]+)\\]").matcher(ascii);
+        if (m.find()) {
+            String ca = m.group(1);
+            if ("GB2312".equalsIgnoreCase(ca) || "GBK".equalsIgnoreCase(ca)) return "GB18030";
+            try {
+                return java.nio.charset.Charset.forName(ca).name();
+            } catch (Exception ignored) { }
+        }
         try {
-            FileOutputStream outputStream = (FileOutputStream) getContentResolver().openOutputStream(uri);
-            OutputStreamWriter writer = new OutputStreamWriter(outputStream);
-            
-            // 生成SGF字符串
-            String sgfString = SGFConverter.convertBoardToSGFString(board);
-            writer.write(sgfString);
-            
-            writer.close();
-            outputStream.close();
-            
-            Toast.makeText(this, getString(R.string.save_success), Toast.LENGTH_SHORT).show();
-        } catch (IOException e) {
-            e.printStackTrace();
+            java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                    .decode(java.nio.ByteBuffer.wrap(raw));
+            return "UTF-8";
+        } catch (Exception e) {
+            return "GB18030";
+        }
+    }
+
+private void saveFile(Uri uri) {
+        if (uri == null) {
             Toast.makeText(this, getString(R.string.save_failed), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // SAF 返回的是 ParcelFileDescriptor.AutoCloseOutputStream 等实现，强转 FileOutputStream
+        // 会抛 ClassCastException（且不属于 IOException，直接崩溃进程）。统一按 OutputStream 处理。
+        String sgfString = SGFConverter.convertBoardToSGFString(board);
+        boolean ok = false;
+        String error = null;
+        try (java.io.OutputStream outputStream = getContentResolver().openOutputStream(uri, "wt")) {
+            if (outputStream == null) throw new IOException("无法打开输出流");
+            java.io.OutputStreamWriter writer =
+                    new java.io.OutputStreamWriter(outputStream, java.nio.charset.StandardCharsets.UTF_8);
+            writer.write(sgfString);
+            writer.flush();
+            ok = true;
+        } catch (IOException | RuntimeException e) {
+            error = e.getMessage();
+            Log_e("保存 SGF 失败", e instanceof Exception ? (Exception) e : null);
+        }
+        if (ok) {
+            Toast.makeText(this, getString(R.string.save_success), Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(this, getString(R.string.save_failed)
+                    + (error != null ? "：" + error : ""), Toast.LENGTH_LONG).show();
         }
     }
     
@@ -2496,7 +2554,8 @@ import java.util.concurrent.atomic.AtomicInteger;
         // native 引擎是进程级单例（static native），且 KataGoEngine 已用 NATIVE_LOCK 保证
         // 与 analyze 严格串行、不会并发崩溃。此处不再 close：屏幕旋转重建 Activity 时
         // 关闭会误伤新实例正在使用的引擎；让引擎随进程存活，避免重复加载模型的开销。
-        stopAnalysisAndWait();
+        // 注意：这里绝不能 join 等待（native 分析最长 30s，join(3s) 会直接 ANR），只作废令牌。
+        scanToken++;
         // 取消可能仍在排队的估算校正，避免 Activity 销毁后刷新已释放的弹窗
         scoreEstimateHandler.removeCallbacksAndMessages(null);
         estimateToken = -1;

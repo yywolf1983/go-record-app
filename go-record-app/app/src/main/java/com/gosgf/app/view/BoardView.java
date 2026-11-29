@@ -76,7 +76,8 @@ public class BoardView extends View {
     // 长按检测
     private long touchDownTime;
     private int touchDownX, touchDownY;
-    private static final long LONG_PRESS_THRESHOLD = 300; // 长按阈值 300ms
+    private static final long LONG_PRESS_THRESHOLD = 500; // 长按阈值：300ms 太短，正常点按就会触发删分支
+    private static final int LONG_PRESS_SLOP_DP = 10;     // 长按期间允许的手指位移
 
     public interface OnBoardTouchListener {
         void onBoardTouch(int x, int y);
@@ -271,6 +272,11 @@ public class BoardView extends View {
     private int marginLeft = 45;
     // 棋盘上边距
     private int marginTop = 45;
+
+    // 复用画笔：onDraw 每帧 new Paint 会在满盘时产生上百次分配，导致抖动
+    private Paint outerPaint;
+    private Paint shadowPaint;
+    private Paint borderPaint;
     
     @Override
     protected void onDraw(Canvas canvas) {
@@ -280,16 +286,22 @@ public class BoardView extends View {
             return;
         }
         
+        if (outerPaint == null) {
+            outerPaint = new Paint();
+            outerPaint.setStyle(Paint.Style.FILL);
+            shadowPaint = new Paint();
+            shadowPaint.setColor(0x22000000);
+            shadowPaint.setStyle(Paint.Style.FILL);
+            borderPaint = new Paint();
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(2);
+            borderPaint.setAntiAlias(true);
+        }
         // 绘制外框（木色边框）
-        Paint outerPaint = new Paint();
         outerPaint.setColor(boardFrameColor);
-        outerPaint.setStyle(Paint.Style.FILL);
         canvas.drawRect(0, 0, getWidth(), getHeight(), outerPaint);
 
         // 棋盘阴影（伪阴影，增强立体感）
-        Paint shadowPaint = new Paint();
-        shadowPaint.setColor(0x22000000);
-        shadowPaint.setStyle(Paint.Style.FILL);
         canvas.drawRect(marginLeft + 5, marginTop + 7,
                 marginLeft + boardWidth + 5, marginTop + boardHeight + 7, shadowPaint);
 
@@ -297,11 +309,7 @@ public class BoardView extends View {
         canvas.drawRect(marginLeft, marginTop, marginLeft + boardWidth, marginTop + boardHeight, boardPaint);
 
         // 棋盘边框线
-        Paint borderPaint = new Paint();
         borderPaint.setColor(boardLineColor);
-        borderPaint.setStyle(Paint.Style.STROKE);
-        borderPaint.setStrokeWidth(2);
-        borderPaint.setAntiAlias(true);
         canvas.drawRect(marginLeft, marginTop, marginLeft + boardWidth, marginTop + boardHeight, borderPaint);
 
         // 绘制棋盘线条
@@ -355,16 +363,19 @@ public class BoardView extends View {
      *  其他尺寸: 仅天元居中
      */
     private int[][] getStarPoints(int size) {
-        if (size == 9) {
-            return new int[][]{{2,2},{2,6},{4,4},{6,2},{6,6}};
-        } else if (size == 13) {
-            return new int[][]{{3,3},{3,9},{6,6},{9,3},{9,9}};
-        } else if (size == 19) {
-            return new int[][]{{3,3},{3,9},{3,15},{9,3},{9,9},{9,15},{15,3},{15,9},{15,15}};
-        } else {
-            int c = (size - 1) / 2;
-            return new int[][]{{c, c}};
+        if (size < 5) {
+            int c0 = (size - 1) / 2;
+            return new int[][]{{c0, c0}};
         }
+        // 通用星位：边距 3/2/1，与 9、13、19 路的传统星位完全一致
+        int margin = (size >= 13) ? 3 : (size >= 9 ? 2 : 1);
+        int far = size - 1 - margin;
+        int c = (size - 1) / 2;
+        return new int[][]{
+                {margin, margin}, {margin, c}, {margin, far},
+                {c, margin}, {c, c}, {c, far},
+                {far, margin}, {far, c}, {far, far}
+        };
     }
 
     private void drawStarPoints(Canvas canvas) {
@@ -866,7 +877,7 @@ public class BoardView extends View {
                 String key = boardX + "," + boardY;
                 if (branchPositions.containsKey(key)) {
                     GoBoard.Move branchMove = branchPositions.get(key);
-                    System.out.println("点击了分支虚影: " + branchMove.x + "," + branchMove.y);
+                    android.util.Log.d("BoardView", "点击分支虚影: " + branchMove.x + "," + branchMove.y);
 
                     if (branchSelectListener != null) {
                         branchSelectListener.onBranchSelect(branchMove);
@@ -961,14 +972,17 @@ public class BoardView extends View {
                 return true;
             }
         } else if (action == MotionEvent.ACTION_UP) {
-            // 检查是否是长按
+            // 检查是否是长按：必须同时满足时长与位移，否则滑动/正常点按会误删分支
             long touchDuration = System.currentTimeMillis() - touchDownTime;
-            if (touchDuration >= LONG_PRESS_THRESHOLD) {
+            float[] downPoint = boardToScreen(touchDownX, touchDownY);
+            float dx = event.getX() - downPoint[0];
+            float dy = event.getY() - downPoint[1];
+            float slop = LONG_PRESS_SLOP_DP * getResources().getDisplayMetrics().density;
+            boolean still = (dx * dx + dy * dy) <= slop * slop;
+            if (touchDuration >= LONG_PRESS_THRESHOLD && still) {
                 String key = touchDownX + "," + touchDownY;
                 if (branchPositions.containsKey(key)) {
                     GoBoard.Move branchMove = branchPositions.get(key);
-                    System.out.println("长按删除分支: " + branchMove.x + "," + branchMove.y);
-
                     if (branchDeleteListener != null) {
                         branchDeleteListener.onBranchDelete(branchMove);
                     }

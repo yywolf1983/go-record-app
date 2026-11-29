@@ -3,6 +3,43 @@ plugins {
     id 'kotlin-android'
 }
 
+// KataGo 源码位置：默认取仓库同级的 KataGo/cpp，也可用 -PkatagoCppPath=... 覆盖。
+// 原实现写死 /Users/yy/github/KataGo/cpp/CMakeLists.txt，换机器/新克隆无法构建。
+// 路径只做 ".." 规范化，绝不能用 canonicalPath：
+// KataGo 的 cpp/CMakeLists.txt 通常是指向 CMakeLists_library.txt 的软链，
+// canonical 后文件名会变成 CMakeLists_library.txt，触发 AGP [CXX1400]（必须是 CMakeLists.txt）。
+def normalizePath = { File f -> f.toPath().normalize().toFile().absolutePath }
+def katagoCpp = null
+def katagoOverride = project.findProperty('katagoCppPath')
+if (katagoOverride != null) {
+    katagoCpp = normalizePath(new File(katagoOverride as String))
+} else {
+    // 依次探测：仓库同级的 KataGo/、以及 ~/github/KataGo（老工程习惯布局）
+    def candidates = [new File(rootDir, '../KataGo/cpp/CMakeLists.txt'),
+                      new File(System.getProperty('user.home'), 'github/KataGo/cpp/CMakeLists.txt')]
+    def hit = candidates.find { it.exists() }
+    katagoCpp = normalizePath(hit != null ? hit : candidates[0])
+}
+if (!katagoCpp.endsWith('CMakeLists.txt')) {
+    throw new GradleException("cmake.path 必须是名为 CMakeLists.txt 的文件（AGP [CXX1400] 限制），当前为: ${katagoCpp}\n" +
+            "若 KataGo 实际脚本名为 CMakeLists_library.txt，请保留 cpp/CMakeLists.txt 这个软链，" +
+            "并用 -PkatagoCppPath=<...>/KataGo/cpp/CMakeLists.txt 指定软链路径（不要指向 _library 文件）。")
+}
+if (!new File(katagoCpp).exists()) {
+    throw new GradleException("找不到 KataGo 的 CMakeLists: ${katagoCpp}\n" +
+            "请将 KataGo 源码放在仓库同级的 KataGo/ 目录，或使用 -PkatagoCppPath=<path>/KataGo/cpp/CMakeLists.txt 指定")
+}
+
+// Eigen 头文件目录：优先 -PeigenIncludeDir，其次探测常见安装位置
+def eigenDir = project.findProperty('eigenIncludeDir')
+if (eigenDir == null) {
+    eigenDir = ['/opt/homebrew/include/eigen3', '/usr/local/include/eigen3', '/usr/include/eigen3']
+            .find { new File(it, 'Eigen/Core').exists() }
+}
+if (eigenDir == null) {
+    throw new GradleException("找不到 Eigen3 头文件，请安装 eigen，或用 -PeigenIncludeDir=<path>/eigen3 指定")
+}
+
 android {
     namespace 'com.gosgf.app'
     compileSdk 34
@@ -28,7 +65,7 @@ android {
                 // 并改为 OPENCL 且把该设备的 libOpenCL.so 放入 jniLibs/<abi>/。
                 arguments '-DUSE_BACKEND=EIGEN',
                           '-DNO_GIT_REVISION=1',
-                          '-DEIGEN3_INCLUDE_DIRS=/opt/homebrew/include/eigen3',
+                          "-DEIGEN3_INCLUDE_DIRS=${eigenDir}",
                           '-DCMAKE_BUILD_TYPE=RelWithDebInfo'
                 cppFlags '-std=c++17'
             }
@@ -55,7 +92,7 @@ android {
         cmake {
             // KataGo 源码树中的库构建脚本（CMakeLists.txt 软链到 CMakeLists_library.txt）
             // 直接产出 libkatago.so，含自写 JNI 封装与引擎全部代码
-            path '/Users/yy/github/KataGo/cpp/CMakeLists.txt'
+            path katagoCpp
             version '3.22.1'
         }
     }

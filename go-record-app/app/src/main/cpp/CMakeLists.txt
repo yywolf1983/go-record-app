@@ -3,6 +3,11 @@
 
 # Sets the minimum version of CMake required to build the native library.
 
+# 说明：本文件当前【未参与构建】。
+# build.gradle 的 externalNativeBuild.cmake.path 指向 KataGo 的 cpp/CMakeLists.txt，
+# 因此这里的 sgf_parser.c / sgf_converter.c / native_interface.c 不会被编译，libgosgf 不会产出
+#（Java 侧的 loadLibrary 与 native 声明已移除，SGF 解析走纯 Java 实现）。
+# 如需启用原生 SGF 解析：把 build.gradle 的 cmake path 指向本文件，并恢复 SGFConverter 的 native 声明。
 cmake_minimum_required(VERSION 3.18.1)
 
 # Declares and names the project.

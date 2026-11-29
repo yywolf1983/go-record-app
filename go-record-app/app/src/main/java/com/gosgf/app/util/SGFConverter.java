@@ -8,19 +8,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class SGFConverter {
-    static {
-        try {
-            System.loadLibrary("gosgf");
-        } catch (UnsatisfiedLinkError e) {
-            // 本地库加载失败，使用 Java 实现
-            System.out.println("Local library not found, using Java implementation");
-        }
-    }
-    // 本地方法声明
-    private static native boolean nativeLoadFromSGF();
-    private static native int[][] nativeGetBoardState();
-    private static native int[][] nativeGetMoveHistory();
-    private static native String[] nativeGetGameInfo();
+    // 说明：app/src/main/cpp 下 CMakeLists 引用的 sgf_parser.c / sgf_converter.c / native_interface.c
+    // 从未存在于仓库，libgosgf 也从未参与任何构建产物，原 loadLibrary + native 声明属死代码，已移除。
     private static final String PROP_GAME_TYPE = "GM";
     private static final String PROP_FILE_FORMAT = "FF";
     private static final String PROP_BOARD_SIZE = "SZ";
@@ -28,6 +17,7 @@ public class SGFConverter {
     private static final String PROP_WHITE_PLAYER = "PW";
     private static final String PROP_RESULT = "RE";
     private static final String PROP_DATE = "DT";
+    private static final String PROP_KOMI = "KM";
     private static final String PROP_HANDICAP = "HA";
     private static final String PROP_BLACK_STONES = "AB";
     private static final String PROP_WHITE_STONES = "AW";
@@ -49,7 +39,8 @@ public class SGFConverter {
         // 添加游戏信息
         root.addProperty(PROP_GAME_TYPE, "1"); // 1 表示围棋
         root.addProperty(PROP_FILE_FORMAT, "4"); // FF[4] 标准
-        root.addProperty(PROP_BOARD_SIZE, "19"); // 19x19 棋盘
+        // 棋盘尺寸按实际 size 写出：此前写死 SZ[19]，9/13 路棋谱另存后全部错位
+        root.addProperty(PROP_BOARD_SIZE, String.valueOf(board.getBoardSize()));
 
         // 添加玩家信息
         if (board.getBlackPlayer() != null && !board.getBlackPlayer().isEmpty()) {
@@ -65,6 +56,9 @@ public class SGFConverter {
             root.addProperty(PROP_DATE, board.getDate());
         }
 
+        // 贴目（KM）：此前从不读写，导致载入后贴目回落成默认值
+        root.addProperty(PROP_KOMI, formatKomi(board.getKomi()));
+
         // 添加让子信息
         int handicap = board.getHandicap();
         root.addProperty(PROP_HANDICAP, String.valueOf(handicap));
@@ -77,8 +71,8 @@ public class SGFConverter {
         // 添加座子信息（AB/AW属性）
         addHandicapStonesToNode(board, root);
 
-        // 添加标记信息（CR属性 - 圆圈标记）
-        addMarksToNode(board, root);
+        // 标记（CR/MA/SQ/TR）随光标节点保存：先写回当前节点属性，再逐节点输出
+        board.persistMarksToCurrentNode();
 
         // 如果有游戏树，转换为SGF节点树
         GoBoard.SGFNode gameTreeRoot = board.getGameTreeRoot();
@@ -118,48 +112,7 @@ public class SGFConverter {
         }
     }
 
-    /**
-     * 将标记信息添加到SGF节点
-     */
-    private static void addMarksToNode(GoBoard board, SGFParser.Node node) {
-        // 保存圆圈标记（CR属性）
-        java.util.List<GoBoard.Position> marks = board.getMarks();
-        if (marks != null && !marks.isEmpty()) {
-            for (GoBoard.Position pos : marks) {
-                String vertex = boardToVertex(pos.x, pos.y);
-                node.addProperty(PROP_CIRCLE, vertex);
-            }
-        }
-
-        // 保存叉号标记（MA属性）
-        java.util.List<GoBoard.Position> crossMarks = board.getCrossMarks();
-        if (crossMarks != null && !crossMarks.isEmpty()) {
-            for (GoBoard.Position pos : crossMarks) {
-                String vertex = boardToVertex(pos.x, pos.y);
-                node.addProperty(PROP_CROSS, vertex);
-            }
-        }
-
-        // 保存方块标记（SQ属性）
-        java.util.List<GoBoard.Position> squareMarks = board.getSquareMarks();
-        if (squareMarks != null && !squareMarks.isEmpty()) {
-            for (GoBoard.Position pos : squareMarks) {
-                String vertex = boardToVertex(pos.x, pos.y);
-                node.addProperty(PROP_SQUARE, vertex);
-            }
-        }
-
-        // 保存三角形标记（TR属性）
-        java.util.List<GoBoard.Position> triangleMarks = board.getTriangleMarks();
-        if (triangleMarks != null && !triangleMarks.isEmpty()) {
-            for (GoBoard.Position pos : triangleMarks) {
-                String vertex = boardToVertex(pos.x, pos.y);
-                node.addProperty(PROP_TRIANGLE, vertex);
-            }
-        }
-    }
-
-    /**
+/**
      * 将GoBoard游戏树转换为SGF节点树
      */
     private static void convertGameTreeToSGF(GoBoard.SGFNode gameNode, SGFParser.Node sgfNode) {
@@ -169,7 +122,8 @@ public class SGFConverter {
 
             // 添加走子属性
             if (gameChild.move != null) {
-                String vertex = boardToVertex(gameChild.move.x, gameChild.move.y);
+                String vertex = (gameChild.move.x < 0 || gameChild.move.y < 0)
+                        ? "" : boardToVertex(gameChild.move.x, gameChild.move.y);
                 if (gameChild.move.player == GoBoard.BLACK) {
                     sgfChild.addProperty(PROP_BLACK_MOVE, vertex);
                 } else {
@@ -211,7 +165,7 @@ public class SGFConverter {
 
         for (GoBoard.Move move : moveHistory) {
             SGFParser.Node moveNode = new SGFParser.Node();
-            String vertex = boardToVertex(move.x, move.y);
+            String vertex = (move.x < 0 || move.y < 0) ? "" : boardToVertex(move.x, move.y);
 
             if (move.player == GoBoard.BLACK) {
                 moveNode.addProperty(PROP_BLACK_MOVE, vertex);
@@ -225,58 +179,25 @@ public class SGFConverter {
     }
     
     public static void loadFromSGF(GoBoard board, SGFParser.Node root) {
-        // 重置棋盘
-        board.newGame();
+        // 先按 SZ 决定尺寸再重置（此前写死 19 路，9/13 路棋谱会整体落在左上角）
+        int size = parseBoardSize(root, board.getBoardSize());
+        board.newGame(size);
 
         // 处理根节点属性
         processNodeProperties(board, root);
 
-        // 检查是否有子节点(如果没有,可能是C实现只返回了根节点属性)
         if (root.children.isEmpty()) {
-            // 尝试使用C实现的走子历史
-            try {
-                // 调用本地方法获取走子历史
-                int[][] moveHistory = nativeGetMoveHistory();
-                if (moveHistory != null && moveHistory.length > 0) {
-                    // 加载走子历史
-                    for (int[] moveData : moveHistory) {
-                        if (moveData.length == 3) {
-                            int x = moveData[0];
-                            int y = moveData[1];
-                            int player = moveData[2];
-                            board.placeStone(x, y);
-                        }
-                    }
-                }
-            } catch (UnsatisfiedLinkError e) {
-                // 本地库调用失败,忽略
-            }
-        } else {
-            // 构建游戏树结构（使用所有分支）
-            System.out.println("开始构建游戏树,根节点子节点数: " + root.children.size());
-
-            if (root.children.isEmpty()) {
-                System.out.println("警告: 根节点没有子节点");
-                return;
-            }
-
-            System.out.println("使用所有分支（共 " + root.children.size() + " 个分支）");
-
-            // 构建游戏树
-            GoBoard.SGFNode gameTree = buildGameTree(root, null);
-
-            System.out.println("游戏树构建完成");
-
-            // 如果没有 PL 属性，检查第一个走子的颜色来确定先手方
-            if (!root.properties.containsKey(PROP_PLAYER_TO_MOVE)) {
-                detectFirstPlayerFromTree(board, gameTree);
-            }
-
-            // 使用新的统一接口设置游戏树
-            board.setGameTreeRoot(gameTree);
-
-            System.out.println("游戏树已设置到board");
+            return;
         }
+        // 构建游戏树（含所有变着分支）
+        GoBoard.SGFNode gameTree = buildGameTree(root, null);
+        // 没有 PL 属性时，用第一个走子的颜色确定先手方
+        if (!root.properties.containsKey(PROP_PLAYER_TO_MOVE)) {
+            detectFirstPlayerFromTree(board, gameTree);
+        }
+        board.setGameTreeRoot(gameTree);
+        // 光标停在根节点（展示初始局面），但 moveHistory 记录主线全部走子
+        board.syncMoveHistoryFromMainLine();
     }
 
     // 构建 GoBoard 游戏树结构
@@ -334,17 +255,9 @@ public class SGFConverter {
         }
         
         if (node.properties.containsKey(PROP_BLACK_MOVE)) {
-            String vertex = node.properties.get(PROP_BLACK_MOVE).get(0);
-            int[] coord = SGFParser.parseVertex(vertex);
-            if (coord[0] != -1 && coord[1] != -1) {
-                return new GoBoard.Move(coord[0], coord[1], GoBoard.BLACK);
-            }
+            return parseMove(node.properties.get(PROP_BLACK_MOVE).get(0), GoBoard.BLACK);
         } else if (node.properties.containsKey(PROP_WHITE_MOVE)) {
-            String vertex = node.properties.get(PROP_WHITE_MOVE).get(0);
-            int[] coord = SGFParser.parseVertex(vertex);
-            if (coord[0] != -1 && coord[1] != -1) {
-                return new GoBoard.Move(coord[0], coord[1], GoBoard.WHITE);
-            }
+            return parseMove(node.properties.get(PROP_WHITE_MOVE).get(0), GoBoard.WHITE);
         }
         
         return null;
@@ -372,9 +285,18 @@ public class SGFConverter {
             board.setDate(node.properties.get(PROP_DATE).get(0));
         }
 
-        // 加载让子信息
-        // 注意：若 SGF 同时给出了 AB/AW（摆子/自定义座子），则优先使用 AB/AW，
-        // 不要再按标准星位布局 setupHandicap，否则会在四角等位置多出额外黑子。
+        // 贴目（KM）
+        if (node.properties.containsKey(PROP_KOMI)) {
+            try {
+                board.setKomi(Float.parseFloat(node.properties.get(PROP_KOMI).get(0)));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+
+        // 先清空旧座子，再按 HA/AB/AW 重建。
+        // 旧实现先 setupHandicap 再 clearHandicapStones，导致 HA[4] 无 AB 的标准让子谱
+        // 座子刚放上就被清掉，整盘错乱。
+        board.clearHandicapStones();
         boolean hasExplicitStones = node.properties.containsKey(PROP_BLACK_STONES)
                 || node.properties.containsKey(PROP_WHITE_STONES);
         if (node.properties.containsKey(PROP_HANDICAP)) {
@@ -383,11 +305,9 @@ public class SGFConverter {
                 board.setHandicap(handicap);
                 if (handicap > 0 && !hasExplicitStones) {
                     board.setupHandicap(handicap);
-                    // 有让子时，默认白方先手
-                    board.setFirstPlayer(GoBoard.WHITE);
+                    board.setFirstPlayer(GoBoard.WHITE); // 让子局默认白先
                 }
-            } catch (NumberFormatException e) {
-                // 忽略无效的让子数
+            } catch (NumberFormatException ignored) {
             }
         }
 
@@ -401,13 +321,10 @@ public class SGFConverter {
             }
         }
 
-        // 清除现有座子
-        board.clearHandicapStones();
-
         // 加载初始棋子位置（AB/AW属性）
         if (node.properties.containsKey(PROP_BLACK_STONES)) {
             for (String vertexList : node.properties.get(PROP_BLACK_STONES)) {
-                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList);
+                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList, board.getBoardSize());
                 for (int[] coord : coords) {
                     if (coord[0] != -1 && coord[1] != -1) {
                         board.addBlackHandicapStone(coord[0], coord[1]);
@@ -417,7 +334,7 @@ public class SGFConverter {
         }
         if (node.properties.containsKey(PROP_WHITE_STONES)) {
             for (String vertexList : node.properties.get(PROP_WHITE_STONES)) {
-                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList);
+                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList, board.getBoardSize());
                 for (int[] coord : coords) {
                     if (coord[0] != -1 && coord[1] != -1) {
                         board.addWhiteHandicapStone(coord[0], coord[1]);
@@ -429,7 +346,7 @@ public class SGFConverter {
         // 加载标记（CR属性 - 圆圈标记）
         if (node.properties.containsKey(PROP_CIRCLE)) {
             for (String vertexList : node.properties.get(PROP_CIRCLE)) {
-                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList);
+                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList, board.getBoardSize());
                 for (int[] coord : coords) {
                     if (coord[0] != -1 && coord[1] != -1) {
                         board.addMark(coord[0], coord[1]);
@@ -441,7 +358,7 @@ public class SGFConverter {
         // 加载叉号标记（MA属性）
         if (node.properties.containsKey(PROP_CROSS)) {
             for (String vertexList : node.properties.get(PROP_CROSS)) {
-                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList);
+                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList, board.getBoardSize());
                 for (int[] coord : coords) {
                     if (coord[0] != -1 && coord[1] != -1) {
                         board.addCrossMark(coord[0], coord[1]);
@@ -453,7 +370,7 @@ public class SGFConverter {
         // 加载方块标记（SQ属性）
         if (node.properties.containsKey(PROP_SQUARE)) {
             for (String vertexList : node.properties.get(PROP_SQUARE)) {
-                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList);
+                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList, board.getBoardSize());
                 for (int[] coord : coords) {
                     if (coord[0] != -1 && coord[1] != -1) {
                         board.addSquareMark(coord[0], coord[1]);
@@ -465,7 +382,7 @@ public class SGFConverter {
         // 加载三角形标记（TR属性）
         if (node.properties.containsKey(PROP_TRIANGLE)) {
             for (String vertexList : node.properties.get(PROP_TRIANGLE)) {
-                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList);
+                List<int[]> coords = SGFParser.parseCompressedVertices(vertexList, board.getBoardSize());
                 for (int[] coord : coords) {
                     if (coord[0] != -1 && coord[1] != -1) {
                         board.addTriangleMark(coord[0], coord[1]);
@@ -477,6 +394,36 @@ public class SGFConverter {
     
 
     
+    /** KM 格式化：整数贴目不输出小数点 */
+    private static String formatKomi(float komi) {
+        if (komi == Math.round(komi)) return String.valueOf(Math.round(komi));
+        return String.valueOf(komi);
+    }
+
+    /** 读取根节点 SZ：支持 SZ[13] 与 SZ[13:19]（矩形按第一维处理） */
+    private static int parseBoardSize(SGFParser.Node root, int fallback) {
+        if (root == null || root.properties == null) return fallback;
+        List<String> values = root.properties.get(PROP_BOARD_SIZE);
+        if (values == null || values.isEmpty() || values.get(0) == null) return fallback;
+        String first = values.get(0).split(":")[0].trim();
+        try {
+            int size = Integer.parseInt(first);
+            if (size >= 2 && size <= 52) return size;
+        } catch (NumberFormatException ignored) {
+        }
+        return fallback;
+    }
+
+    /** 解析一手：空值即 Pass（SGF 用 B[] / W[] 表示虚手） */
+    private static GoBoard.Move parseMove(String vertex, int player) {
+        if (vertex == null || vertex.trim().isEmpty()) {
+            return new GoBoard.Move(-1, -1, player);
+        }
+        int[] coord = SGFParser.parseVertex(vertex.trim(), 52);
+        if (coord[0] == -1 || coord[1] == -1) return null;
+        return new GoBoard.Move(coord[0], coord[1], player);
+    }
+
     public static String convertBoardToSGFString(GoBoard board) {
         SGFParser.Node root = convertToSGF(board);
         return SGFParser.generate(root);
@@ -489,7 +436,8 @@ public class SGFConverter {
     
     // 辅助方法：将棋盘坐标转换为SGF顶点表示
     public static String boardToVertex(int x, int y) {
-        return SGFParser.generateVertex(x, y);
+        // 生成侧按最大范围输出，解析侧才需要按当前棋盘尺寸校验
+        return SGFParser.generateVertex(x, y, 52);
     }
     
     // 辅助方法：将SGF顶点表示转换为棋盘坐标

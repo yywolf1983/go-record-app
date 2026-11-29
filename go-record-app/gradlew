@@ -1,0 +1,19 @@
+#!/usr/bin/env sh
+
+set -e
+
+# Gradle wrapper script
+dirname="$(cd "$(dirname "$0")" && pwd)"
+
+# 使用本地下载的 Gradle 8.10.1（兼容 Java 21）
+GRADLE_HOME="$dirname/gradle-8.10.1"
+
+if [ ! -d "$GRADLE_HOME" ]; then
+    echo "Error: Gradle 8.10.1 not found!"
+    echo "Please download Gradle 8.10.1 first."
+    exit 1
+fi
+
+echo "Running Gradle 8.10.1..."
+"$GRADLE_HOME/bin/gradle" "$@"
+
