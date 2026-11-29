@@ -2,6 +2,9 @@ package com.gosgf.app.view;
 
 import com.gosgf.app.R;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -10,7 +13,9 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.Toast;
 
 import androidx.core.content.ContextCompat;
@@ -77,7 +82,33 @@ public class BoardView extends View {
     private long touchDownTime;
     private int touchDownX, touchDownY;
     private static final long LONG_PRESS_THRESHOLD = 500; // 长按阈值：300ms 太短，正常点按就会触发删分支
-    private static final int LONG_PRESS_SLOP_DP = 10;     // 长按期间允许的手指位移
+
+    // ===== 缩放 / 平移 =====
+    /** 内容坐标 -> 屏幕坐标: screen = content * zoom + offset */
+    private float zoom = 1f;
+    private float offsetX = 0f;
+    private float offsetY = 0f;
+    private static final float MIN_ZOOM = 1f;
+    private static final float MAX_ZOOM = 5f;
+    /** 视角复位动画：基础时长 + 按放大倍数递增，最多 420ms */
+    private static final long ZOOM_RESET_BASE_MS = 240;
+    private static final long ZOOM_RESET_MAX_MS = 420;
+    /** 单击判定阈值(dp)：超出即视为拖动平移，不落子 */
+    private static final int TAP_SLOP_DP = 12;
+
+    private ScaleGestureDetector scaleDetector;
+    private float scaleLastFocusX, scaleLastFocusY;
+
+    // 手势状态
+    private boolean isDragging = false;        // 已进入拖动/缩放手势，本次按下不再落子
+    private boolean isMultiTouch = false;      // 本次手势出现过多指
+    private boolean touchInBoard = false;      // 按下点是否落在棋盘格上
+    private float downScreenX, downScreenY;
+    private float lastScreenX, lastScreenY;
+    private float tapSlopPx;
+
+    /** 视角动画（复位用），用户触摸时立即取消 */
+    private ValueAnimator zoomAnimator;
 
     public interface OnBoardTouchListener {
         void onBoardTouch(int x, int y);
@@ -155,10 +186,58 @@ public class BoardView extends View {
 
         branchPositions = new java.util.HashMap<>();
         selectedBranchPositions = new java.util.HashSet<>();
+
+        tapSlopPx = TAP_SLOP_DP * getResources().getDisplayMetrics().density;
+
+        // 双指缩放：只改 zoom/offset，绘制与命中都走同一套变换
+        scaleDetector = new ScaleGestureDetector(getContext(),
+                new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    @Override
+                    public boolean onScaleBegin(ScaleGestureDetector detector) {
+                        cancelZoomAnimation(); // 双指接管当前视角
+                        scaleLastFocusX = detector.getFocusX();
+                        scaleLastFocusY = detector.getFocusY();
+                        return true;
+                    }
+
+                    @Override
+                    public boolean onScale(ScaleGestureDetector detector) {
+                        if (board == null) return false;
+
+                        // 先跟随双指焦点平移，再以焦点为锚点缩放
+                        float focusX = detector.getFocusX();
+                        float focusY = detector.getFocusY();
+                        offsetX += focusX - scaleLastFocusX;
+                        offsetY += focusY - scaleLastFocusY;
+                        scaleLastFocusX = focusX;
+                        scaleLastFocusY = focusY;
+
+                        float newZoom = clampZoom(zoom * detector.getScaleFactor());
+                        // 焦点下的内容点保持不动
+                        float anchorX = (focusX - offsetX) / zoom;
+                        float anchorY = (focusY - offsetY) / zoom;
+                        zoom = newZoom;
+                        offsetX = focusX - anchorX * zoom;
+                        offsetY = focusY - anchorY * zoom;
+
+                        clampOffset();
+                        invalidate();
+                        return true;
+                    }
+                });
+        scaleDetector.setQuickScaleEnabled(false);
     }
     
     public void setBoard(GoBoard board) {
+        int oldSize = this.board != null ? this.board.getBoardSize() : -1;
         this.board = board;
+        int newSize = board != null ? board.getBoardSize() : -1;
+        // 切换棋盘大小（9/13/19路等）时缩放比例已无意义，回到 1x
+        if (oldSize > 0 && newSize > 0 && oldSize != newSize) {
+            zoom = MIN_ZOOM;
+            offsetX = 0f;
+            offsetY = 0f;
+        }
         invalidate();
     }
     
@@ -266,6 +345,9 @@ public class BoardView extends View {
         // 居中: 四边余量均分
         marginLeft = (int) ((w - boardWidth) / 2);
         marginTop = (int) ((h - boardHeight) / 2);
+
+        // 布局变化后（切棋盘大小/旋屏）保持缩放有效，并重算平移边界
+        clampOffset();
     }
 
     // 棋盘左边距
@@ -300,6 +382,11 @@ public class BoardView extends View {
         // 绘制外框（木色边框）
         outerPaint.setColor(boardFrameColor);
         canvas.drawRect(0, 0, getWidth(), getHeight(), outerPaint);
+
+        // ===== 棋盘内容统一走 zoom/offset 变换：绘制与触摸命中共用同一套坐标 =====
+        canvas.save();
+        canvas.translate(offsetX, offsetY);
+        canvas.scale(zoom, zoom);
 
         // 棋盘阴影（伪阴影，增强立体感）
         canvas.drawRect(marginLeft + 5, marginTop + 7,
@@ -340,6 +427,8 @@ public class BoardView extends View {
 
         // 绘制坐标
         drawCoordinates(canvas);
+
+        canvas.restore();
     }
     
     private void drawBoardLines(Canvas canvas) {
@@ -855,160 +944,375 @@ public class BoardView extends View {
         }
     }
     
-    @Override
-    public boolean onTouchEvent(MotionEvent event) {
-        int action = event.getAction();
+    // ===== 缩放 / 平移工具方法 =====
 
-        if (action == MotionEvent.ACTION_DOWN) {
-            float x = event.getX();
-            float y = event.getY();
+    private float clampZoom(float value) {
+        return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, value));
+    }
 
-            // 转换为棋盘坐标
-            int boardX = (int) ((x - marginLeft + cellSize / 2) / cellSize);
-            int boardY = (int) ((y - marginTop + cellSize / 2) / cellSize);
-
-            // 检查坐标是否在棋盘范围内
-            if (boardX >= 0 && boardX < boardSize() && boardY >= 0 && boardY < boardSize()) {
-                touchDownTime = System.currentTimeMillis();
-                touchDownX = boardX;
-                touchDownY = boardY;
-
-                // 检查是否点击了分支虚影
-                String key = boardX + "," + boardY;
-                if (branchPositions.containsKey(key)) {
-                    GoBoard.Move branchMove = branchPositions.get(key);
-                    android.util.Log.d("BoardView", "点击分支虚影: " + branchMove.x + "," + branchMove.y);
-
-                    if (branchSelectListener != null) {
-                        branchSelectListener.onBranchSelect(branchMove);
-                    }
-                    return true;
-                }
-
-                // 如果在摆子模式下
-                if (isPlaceMode) {
-                    int currentStone = board.getBoard()[boardY][boardX];
-                    boolean isSamePosition = (boardX == lastPlaceX && boardY == lastPlaceY);
-
-                    if (isSamePosition) {
-                        // 同一位置点击：黑棋→白棋→删除→黑棋 循环
-                        if (currentStone == GoBoard.BLACK) {
-                            // 黑棋 → 换成白棋
-                            board.removeHandicapStone(boardX, boardY);
-                            board.addWhiteHandicapStone(boardX, boardY);
-                        } else if (currentStone == GoBoard.WHITE) {
-                            // 白棋 → 删除
-                            board.removeHandicapStone(boardX, boardY);
-                            lastPlaceX = -1; // 重置位置
-                            lastPlaceY = -1;
-                        }
-                    } else {
-                        // 不同位置：放置黑棋
-                        board.addBlackHandicapStone(boardX, boardY);
-                        lastPlaceX = boardX;
-                        lastPlaceY = boardY;
-                    }
-                    refresh();
-                    return true;
-                }
-
-                // 如果在标记模式下
-                if (isMarkMode) {
-                    if (markPlaceListener != null) {
-                        markPlaceListener.onMarkPlace(boardX, boardY);
-                    }
-                    return true;
-                }
-
-                // 如果在死子标记模式下
-                if (isDeadStoneMarkMode) {
-                    int currentStone = board.getBoard()[boardY][boardX];
-                    if (currentStone != GoBoard.EMPTY) {
-                        // 检查点击的棋子是否匹配要标记的玩家
-                        if ((deadStonePlayer == GoBoard.BLACK && currentStone == GoBoard.BLACK) ||
-                            (deadStonePlayer == GoBoard.WHITE && currentStone == GoBoard.WHITE)) {
-                            // 检查是否已经有死子标记
-                            boolean hasDeadMark = false;
-                            for (Position pos : board.getDeadBlackStones()) {
-                                if (pos.x == boardX && pos.y == boardY) {
-                                    hasDeadMark = true;
-                                    break;
-                                }
-                            }
-                            if (!hasDeadMark) {
-                                for (Position pos : board.getDeadWhiteStones()) {
-                                    if (pos.x == boardX && pos.y == boardY) {
-                                        hasDeadMark = true;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if (hasDeadMark) {
-                                // 移除死子标记
-                                board.removeDeadStone(boardX, boardY);
-                                Toast.makeText(getContext(), "已移除死子标记", Toast.LENGTH_SHORT).show();
-                            } else {
-                                // 添加死子标记
-                                if (deadStonePlayer == GoBoard.BLACK) {
-                                    board.addDeadBlackStone(boardX, boardY);
-                                    Toast.makeText(getContext(), "已标记黑棋死子", Toast.LENGTH_SHORT).show();
-                                } else {
-                                    board.addDeadWhiteStone(boardX, boardY);
-                                    Toast.makeText(getContext(), "已标记白棋死子", Toast.LENGTH_SHORT).show();
-                                }
-                            }
-                            refresh();
-                        }
-                    }
-                    return true;
-                }
-
-                // 如果点击的不是分支虚影，直接落子（创建新分支）
-                // 无论是否有其他分支，都允许用户创建新分支
-                if (touchListener != null) {
-                    touchListener.onBoardTouch(boardX, boardY);
-                }
-                return true;
-            }
-        } else if (action == MotionEvent.ACTION_UP) {
-            // 检查是否是长按：必须同时满足时长与位移，否则滑动/正常点按会误删分支
-            long touchDuration = System.currentTimeMillis() - touchDownTime;
-            float[] downPoint = boardToScreen(touchDownX, touchDownY);
-            float dx = event.getX() - downPoint[0];
-            float dy = event.getY() - downPoint[1];
-            float slop = LONG_PRESS_SLOP_DP * getResources().getDisplayMetrics().density;
-            boolean still = (dx * dx + dy * dy) <= slop * slop;
-            if (touchDuration >= LONG_PRESS_THRESHOLD && still) {
-                String key = touchDownX + "," + touchDownY;
-                if (branchPositions.containsKey(key)) {
-                    GoBoard.Move branchMove = branchPositions.get(key);
-                    if (branchDeleteListener != null) {
-                        branchDeleteListener.onBranchDelete(branchMove);
-                    }
-                    return true;
-                }
-            }
+    /** 限制平移偏移：棋盘内容不脱离视图；内容小于视图时居中（zoom=1 即恢复原布局位置） */
+    private void clampOffset() {
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) {
+            offsetX = 0f;
+            offsetY = 0f;
+            return;
+        }
+        if (zoom <= MIN_ZOOM + 0.001f) {
+            zoom = MIN_ZOOM;
+            offsetX = 0f;
+            offsetY = 0f;
+            return;
         }
 
-        return super.onTouchEvent(event);
-    }
-    
-    // 辅助方法：将屏幕坐标转换为棋盘坐标
-    public int[] screenToBoard(float x, float y) {
-        int boardX = (int) ((x - marginLeft + cellSize / 2) / cellSize);
-        int boardY = (int) ((y - marginTop + cellSize / 2) / cellSize);
+        float left = marginLeft;
+        float top = marginTop;
+        float right = marginLeft + boardWidth;
+        float bottom = marginTop + boardHeight;
 
+        // 内容左右/上下都不能露出空白：offset 的有效区间
+        float minOffX = w - right * zoom;
+        float maxOffX = -left * zoom;
+        float minOffY = h - bottom * zoom;
+        float maxOffY = -top * zoom;
+
+        if (minOffX > maxOffX) {
+            offsetX = (w - (left + right) * zoom) / 2f; // 内容比视图窄：居中
+        } else {
+            offsetX = Math.max(minOffX, Math.min(maxOffX, offsetX));
+        }
+        if (minOffY > maxOffY) {
+            offsetY = (h - (top + bottom) * zoom) / 2f;
+        } else {
+            offsetY = Math.max(minOffY, Math.min(maxOffY, offsetY));
+        }
+    }
+
+    /** 屏幕坐标 -> 内容坐标（即未缩放时的布局坐标） */
+    private float toContentX(float screenX) {
+        return (screenX - offsetX) / zoom;
+    }
+
+    private float toContentY(float screenY) {
+        return (screenY - offsetY) / zoom;
+    }
+
+    /** 内容坐标 -> 棋盘交点坐标，越界返回 null */
+    private int[] contentToBoard(float contentX, float contentY) {
+        if (cellSize <= 0) return null;
+        // 用 floor 而非截断：负值一侧也保持「交点 ±半个格子」的对称命中范围
+        int boardX = (int) Math.floor((contentX - marginLeft + cellSize / 2) / cellSize);
+        int boardY = (int) Math.floor((contentY - marginTop + cellSize / 2) / cellSize);
         if (boardX >= 0 && boardX < boardSize() && boardY >= 0 && boardY < boardSize()) {
             return new int[]{boardX, boardY};
         }
         return null;
     }
 
-    // 辅助方法：将棋盘坐标转换为屏幕坐标
+    public float getZoom() {
+        return zoom;
+    }
+
+    public boolean isZoomed() {
+        return zoom > MIN_ZOOM + 0.001f;
+    }
+
+    /** 以视图中心为锚点设置缩放（1x ~ 5x），自动裁剪平移范围 */
+    public void setZoom(float target) {
+        float anchorX = toContentX(getWidth() / 2f);
+        float anchorY = toContentY(getHeight() / 2f);
+        zoom = clampZoom(target);
+        offsetX = getWidth() / 2f - anchorX * zoom;
+        offsetY = getHeight() / 2f - anchorY * zoom;
+        clampOffset();
+        invalidate();
+    }
+
+    public void zoomIn() {
+        setZoom(zoom * 1.5f);
+    }
+
+    public void zoomOut() {
+        setZoom(zoom / 1.5f);
+    }
+
+    /** 恢复原始视图：带缓动动画逐步缩回 1x、无平移；用户触摸会立即接管当前视角 */
+    public void resetZoom() {
+        if (zoom <= MIN_ZOOM + 0.001f && Math.abs(offsetX) < 0.5f && Math.abs(offsetY) < 0.5f) {
+            return; // 已在 1x 全景，无需动画
+        }
+        long duration = Math.min(ZOOM_RESET_MAX_MS,
+                ZOOM_RESET_BASE_MS + (long) ((zoom - MIN_ZOOM) * 70));
+        animateZoomTo(MIN_ZOOM, 0f, 0f, duration);
+    }
+
+    /** 从当前 zoom/offset 缓动到目标视角 */
+    private void animateZoomTo(final float targetZoom, final float targetOffsetX, final float targetOffsetY, long duration) {
+        cancelZoomAnimation();
+
+        final float startZoom = zoom;
+        final float startOffsetX = offsetX;
+        final float startOffsetY = offsetY;
+
+        ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
+        animator.setDuration(duration);
+        animator.setInterpolator(new DecelerateInterpolator());
+        animator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator animation) {
+                float t = (float) animation.getAnimatedValue();
+                zoom = startZoom + (targetZoom - startZoom) * t;
+                offsetX = startOffsetX + (targetOffsetX - startOffsetX) * t;
+                offsetY = startOffsetY + (targetOffsetY - startOffsetY) * t;
+                invalidate();
+            }
+        });
+        animator.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                // 被用户手势中断时 zoomAnimator 已被置空，此时不要跳变到目标值
+                if (zoomAnimator != animation) return;
+                zoom = targetZoom;
+                offsetX = targetOffsetX;
+                offsetY = targetOffsetY;
+                zoomAnimator = null;
+                clampOffset();
+                invalidate();
+            }
+        });
+
+        zoomAnimator = animator;
+        animator.start();
+    }
+
+    private void cancelZoomAnimation() {
+        ValueAnimator animator = zoomAnimator;
+        zoomAnimator = null;
+        if (animator != null && animator.isRunning()) {
+            animator.cancel();
+        }
+    }
+
+    /** 单击落在棋盘交点上的处理（原 ACTION_DOWN 逻辑，改为抬手时执行，避免拖动/缩放时误落子） */
+    private void performTap(int boardX, int boardY) {
+        if (board == null) return;
+        if (boardX < 0 || boardY < 0 || boardX >= boardSize() || boardY >= boardSize()) return;
+
+        // 检查是否点击了分支虚影
+        String key = boardX + "," + boardY;
+        if (branchPositions.containsKey(key)) {
+            GoBoard.Move branchMove = branchPositions.get(key);
+            android.util.Log.d("BoardView", "点击分支虚影: " + branchMove.x + "," + branchMove.y);
+            if (branchSelectListener != null) {
+                branchSelectListener.onBranchSelect(branchMove);
+            }
+            return;
+        }
+
+        // 摆子模式
+        if (isPlaceMode) {
+            int currentStone = board.getBoard()[boardY][boardX];
+            boolean isSamePosition = (boardX == lastPlaceX && boardY == lastPlaceY);
+
+            if (isSamePosition) {
+                // 同一位置点击：黑棋→白棋→删除→黑棋 循环
+                if (currentStone == GoBoard.BLACK) {
+                    board.removeHandicapStone(boardX, boardY);
+                    board.addWhiteHandicapStone(boardX, boardY);
+                } else if (currentStone == GoBoard.WHITE) {
+                    board.removeHandicapStone(boardX, boardY);
+                    lastPlaceX = -1; // 重置位置
+                    lastPlaceY = -1;
+                }
+            } else {
+                // 不同位置：放置黑棋
+                board.addBlackHandicapStone(boardX, boardY);
+                lastPlaceX = boardX;
+                lastPlaceY = boardY;
+            }
+            refresh();
+            return;
+        }
+
+        // 标记模式
+        if (isMarkMode) {
+            if (markPlaceListener != null) {
+                markPlaceListener.onMarkPlace(boardX, boardY);
+            }
+            return;
+        }
+
+        // 死子标记模式
+        if (isDeadStoneMarkMode) {
+            int currentStone = board.getBoard()[boardY][boardX];
+            if (currentStone != GoBoard.EMPTY) {
+                // 检查点击的棋子是否匹配要标记的玩家
+                if ((deadStonePlayer == GoBoard.BLACK && currentStone == GoBoard.BLACK) ||
+                    (deadStonePlayer == GoBoard.WHITE && currentStone == GoBoard.WHITE)) {
+                    // 检查是否已经有死子标记
+                    boolean hasDeadMark = false;
+                    for (Position pos : board.getDeadBlackStones()) {
+                        if (pos.x == boardX && pos.y == boardY) {
+                            hasDeadMark = true;
+                            break;
+                        }
+                    }
+                    if (!hasDeadMark) {
+                        for (Position pos : board.getDeadWhiteStones()) {
+                            if (pos.x == boardX && pos.y == boardY) {
+                                hasDeadMark = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (hasDeadMark) {
+                        // 移除死子标记
+                        board.removeDeadStone(boardX, boardY);
+                        Toast.makeText(getContext(), "已移除死子标记", Toast.LENGTH_SHORT).show();
+                    } else {
+                        // 添加死子标记
+                        if (deadStonePlayer == GoBoard.BLACK) {
+                            board.addDeadBlackStone(boardX, boardY);
+                            Toast.makeText(getContext(), "已标记黑棋死子", Toast.LENGTH_SHORT).show();
+                        } else {
+                            board.addDeadWhiteStone(boardX, boardY);
+                            Toast.makeText(getContext(), "已标记白棋死子", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                    refresh();
+                }
+            }
+            return;
+        }
+
+        // 普通落子（创建新分支）：无论是否有其他分支，都允许创建
+        if (touchListener != null) {
+            touchListener.onBoardTouch(boardX, boardY);
+        }
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (board == null) {
+            return super.onTouchEvent(event);
+        }
+
+        // 双指缩放交给 ScaleGestureDetector（只响应多指，不影响单指点按）
+        scaleDetector.onTouchEvent(event);
+
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN: {
+                // 新的一按立即接管视角：中断进行中的复位动画，从当前比例继续
+                cancelZoomAnimation();
+                downScreenX = event.getX();
+                downScreenY = event.getY();
+                lastScreenX = downScreenX;
+                lastScreenY = downScreenY;
+                touchDownTime = System.currentTimeMillis();
+                isDragging = false;
+                isMultiTouch = false;
+
+                int[] hit = contentToBoard(toContentX(downScreenX), toContentY(downScreenY));
+                touchInBoard = hit != null;
+                touchDownX = hit != null ? hit[0] : -1;
+                touchDownY = hit != null ? hit[1] : -1;
+                break;
+            }
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                // 第二指落下即判定为缩放手势，本次不落子
+                isMultiTouch = true;
+                isDragging = true;
+                break;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (event.getPointerCount() > 1 || scaleDetector.isInProgress()) {
+                    isMultiTouch = true;
+                    break;
+                }
+                float x = event.getX();
+                float y = event.getY();
+                float dx = x - lastScreenX;
+                float dy = y - lastScreenY;
+                lastScreenX = x;
+                lastScreenY = y;
+
+                if (!isDragging) {
+                    float totalX = x - downScreenX;
+                    float totalY = y - downScreenY;
+                    if (totalX * totalX + totalY * totalY > tapSlopPx * tapSlopPx) {
+                        isDragging = true; // 超出点击容差：视为拖动，抬手不落子
+                    }
+                }
+                if (isDragging && isZoomed()) {
+                    // 放大后单指拖动查看局部
+                    offsetX += dx;
+                    offsetY += dy;
+                    clampOffset();
+                    invalidate();
+                }
+                break;
+            }
+            case MotionEvent.ACTION_POINTER_UP: {
+                // 抬起一指后剩余手指继续拖动：把参照点挪到剩余手指上
+                isMultiTouch = true;
+                isDragging = true;
+                int upIndex = event.getActionIndex();
+                int remainIndex = (upIndex == 0) ? 1 : 0;
+                if (remainIndex < event.getPointerCount()) {
+                    lastScreenX = event.getX(remainIndex);
+                    lastScreenY = event.getY(remainIndex);
+                }
+                break;
+            }
+            case MotionEvent.ACTION_UP: {
+                long touchDuration = System.currentTimeMillis() - touchDownTime;
+                float dx = event.getX() - downScreenX;
+                float dy = event.getY() - downScreenY;
+                boolean still = (dx * dx + dy * dy) <= tapSlopPx * tapSlopPx;
+
+                if (!isMultiTouch && !isDragging && still) {
+                    if (touchDuration >= LONG_PRESS_THRESHOLD) {
+                        // 长按：仅对分支虚影生效（删除该分支）
+                        if (touchInBoard) {
+                            String key = touchDownX + "," + touchDownY;
+                            GoBoard.Move branchMove = branchPositions.get(key);
+                            if (branchMove != null && branchDeleteListener != null) {
+                                branchDeleteListener.onBranchDelete(branchMove);
+                            }
+                        }
+                    } else {
+                        performTap(touchDownX, touchDownY);
+                    }
+                }
+                isDragging = false;
+                isMultiTouch = false;
+                touchInBoard = false;
+                break;
+            }
+            case MotionEvent.ACTION_CANCEL: {
+                isDragging = false;
+                isMultiTouch = false;
+                touchInBoard = false;
+                break;
+            }
+            default:
+                break;
+        }
+
+        return true;
+    }
+
+    // 辅助方法：将屏幕坐标转换为棋盘坐标（含缩放/平移换算）
+    public int[] screenToBoard(float x, float y) {
+        return contentToBoard(toContentX(x), toContentY(y));
+    }
+
+    // 辅助方法：将棋盘坐标转换为屏幕坐标（含缩放/平移换算）
     public float[] boardToScreen(int x, int y) {
-        float screenX = marginLeft + x * cellSize;
-        float screenY = marginTop + y * cellSize;
+        float screenX = (marginLeft + x * cellSize) * zoom + offsetX;
+        float screenY = (marginTop + y * cellSize) * zoom + offsetY;
         return new float[]{screenX, screenY};
     }
 
@@ -1069,5 +1373,12 @@ public class BoardView extends View {
     public void refresh() {
         calculateLayout(getWidth(), getHeight());
         invalidate();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        // 视图销毁时停掉动画，避免持有已销毁视图
+        cancelZoomAnimation();
+        super.onDetachedFromWindow();
     }
 }

@@ -940,6 +940,8 @@ import java.util.concurrent.atomic.AtomicInteger;
         boardView.setTerritoryMode(false);
         boolean success = board.placeStone(x, y);
         if (success) {
+            // 放大落子完成后自动恢复 1x 全景，便于继续看整盘；落子失败则保持当前视角
+            boardView.resetZoom();
             boardView.refresh();
             updateCommentDisplay();
             // 用户落子后轮到 AI，自动触发应手
