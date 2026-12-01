@@ -834,7 +834,17 @@ import java.util.concurrent.atomic.AtomicInteger;
                 final List<AnalysisMark> finalMarks = marks;
                 if (myToken == analysisToken) {
                     runOnUiThread(() -> {
-                        if (finalMarks != null) boardView.setAnalysisMarks(finalMarks);
+                        // 过滤当前局面下无法落子的候选点（打劫立即回提、自杀、全局同形），
+                        // 避免棋盘提示与实际可落子位置不一致
+                        List<AnalysisMark> legalMarks = null;
+                        if (finalMarks != null) {
+                            legalMarks = new ArrayList<>();
+                            for (AnalysisMark mark : finalMarks) {
+                                if (mark.x < 0 || mark.y < 0) continue; // pass 本就不绘制
+                                if (board.isLegalMove(mark.x, mark.y)) legalMarks.add(mark);
+                            }
+                        }
+                        if (legalMarks != null) boardView.setAnalysisMarks(legalMarks);
                         else boardView.clearAnalysisMarks();
                         // 刷新步数行末的胜率/优子（以引擎结果为准）
                         int cur = board.getCurrentMoveIndex();

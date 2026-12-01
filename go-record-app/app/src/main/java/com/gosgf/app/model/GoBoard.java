@@ -269,6 +269,25 @@ public class GoBoard {
         return true;
     }
 
+    /**
+     * 无副作用地判断当前行棋方能否在 (x,y) 落子。
+     * 判定规则与 placeStone 完全一致：边界、非空、自杀、superko（含打劫立即回提）。
+     * 供 AI 候选点与引擎分析提示过滤使用，避免显示/选择实际无法落子的点。
+     */
+    public boolean isLegalMove(int x, int y) {
+        if (x < 0 || x >= boardSize || y < 0 || y >= boardSize) return false;
+        if (board[y][x] != EMPTY) return false;
+
+        int[][] tempBoard = BoardLogic.copyBoard(board);
+        tempBoard[y][x] = currentPlayer;
+        BoardLogic.captureStones(tempBoard, x, y, currentPlayer);
+
+        if (!BoardLogic.hasLiberty(tempBoard, x, y, currentPlayer)) return false;
+
+        int opponent = (currentPlayer == BLACK) ? WHITE : BLACK;
+        return !positionHashes.contains(boardHash(tempBoard, opponent));
+    }
+
     /** 虚手处理 */
     private boolean placePassStone() {
         Move passMove = new Move(-1, -1, currentPlayer);

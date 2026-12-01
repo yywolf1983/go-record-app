@@ -48,4 +48,31 @@ public class KoBugTest {
         assertFalse("打劫不能立即回提 (5,5) 应被拦", retry);
         assertEquals("应提示打劫禁着", "此处为打劫，不能立即回提", board.getLastErrorMessage());
     }
+
+    /**
+     * 棋盘提示过滤依赖 isLegalMove：打劫立即回提点必须判为非法，且判定过程无副作用
+     * （否则后台分析会在过滤提示时意外改动棋盘）。
+     */
+    @Test
+    public void testIsLegalMoveRejectsKoRetryWithoutSideEffect() {
+        board.placeStone(4, 5);   // 黑
+        board.placeStone(5, 5);   // 白 A（劫子）
+        board.placeStone(5, 4);   // 黑
+        board.placeStone(6, 4);   // 白
+        board.placeStone(5, 6);   // 黑
+        board.placeStone(6, 6);   // 白
+        board.placeStone(9, 9);   // 黑（无关占位）
+        board.placeStone(7, 5);   // 白
+        assertTrue("黑应在 (6,5) 提劫", board.placeStone(6, 5));
+
+        int[][] before = board.getBoardSnapshot();
+        int playerBefore = board.getCurrentPlayer();
+        int movesBefore = board.getCurrentMoveIndex();
+
+        assertFalse("打劫立即回提点 (5,5) 应判为非法", board.isLegalMove(5, 5));
+
+        assertArrayEquals("合法性判定不得改变棋盘", before, board.getBoardSnapshot());
+        assertEquals("合法性判定不得改变行棋方", playerBefore, board.getCurrentPlayer());
+        assertEquals("合法性判定不得写入棋谱", movesBefore, board.getCurrentMoveIndex());
+    }
 }
