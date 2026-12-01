@@ -86,7 +86,9 @@
     <!-- 人机对战 -->
     <string name="vs_play">人机对战</string>
     <string name="vs_end">结束对战</string>
-    <string name="vs_status_off">人机对战未开启 · 点击此处在设置中开启</string>
+    <string name="vs_status_off">人机对战未开启</string>
+    <string name="vs_ai_black">AI执黑</string>
+    <string name="vs_ai_white">AI执白</string>
     <string name="vs_title">人机对战</string>
     <string name="vs_choose_color">选择你的执子</string>
     <string name="vs_human_black">我执黑 · AI 执白</string>

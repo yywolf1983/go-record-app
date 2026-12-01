@@ -303,26 +303,57 @@
             </LinearLayout>
         </LinearLayout>
 
-        <!-- 人机对战：入口 + 状态 -->
+        <!-- 人机对战：状态文字 + 两个开关（AI执黑 / AI执白），随时开启关闭 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
             android:gravity="center_vertical"
-            android:layout_marginTop="4dp"
-            android:paddingHorizontal="2dp">
+            android:layout_marginTop="6dp"
+            android:background="@drawable/bg_vs_bar"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="4dp">
 
-            <!-- 入口已移入「实时分析」设置页；点击此状态行可随时打开设置 -->
             <TextView
                 android:id="@+id/tv_vs_status"
-                android:layout_width="match_parent"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:background="?android:attr/selectableItemBackground"
-                android:paddingTop="4dp"
-                android:paddingBottom="4dp"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
                 android:text="@string/vs_status_off"
-                android:textSize="12sp"
+                android:textSize="11sp"
                 android:textColor="@color/text_secondary" />
+
+            <androidx.appcompat.widget.AppCompatButton
+                android:id="@+id/btn_vs_ai_black"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingHorizontal="10dp"
+                android:background="@drawable/bg_vs_button"
+                android:drawableStart="@drawable/ic_stone_black"
+                android:drawablePadding="5dp"
+                android:text="@string/vs_ai_black"
+                android:textSize="11sp"
+                android:textAllCaps="false"
+                android:textColor="@color/text_primary" />
+
+            <androidx.appcompat.widget.AppCompatButton
+                android:id="@+id/btn_vs_ai_white"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingHorizontal="10dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_vs_button"
+                android:drawableStart="@drawable/ic_stone_white"
+                android:drawablePadding="5dp"
+                android:text="@string/vs_ai_white"
+                android:textSize="11sp"
+                android:textAllCaps="false"
+                android:textColor="@color/text_primary" />
         </LinearLayout>
     </LinearLayout>
 

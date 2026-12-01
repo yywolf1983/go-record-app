@@ -17,6 +17,7 @@ import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.ImageButton;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -152,7 +153,9 @@ import java.util.concurrent.atomic.AtomicInteger;
     private static final Integer[] THREAD_VALUES = {1, 2, 4, 6, 8};
 
     // ==================== 人机对战 ====================
-    private TextView tvVsStatus; // 状态行；点击可打开「实时分析」设置页随时开启/调整对战
+    private TextView tvVsStatus; // 状态行
+    private Button btnVsAiBlack; // 菜单下方开关：AI执黑
+    private Button btnVsAiWhite; // 菜单下方开关：AI执白
     private boolean vsMode = false;          // 是否处于人机对战
     private int humanColor = GoBoard.BLACK;  // 用户执子
     private int aiColor = GoBoard.WHITE;    // AI 执子
@@ -455,9 +458,13 @@ import java.util.concurrent.atomic.AtomicInteger;
         btnScore = findViewById(R.id.btn_score);
         btnShowNumbers = findViewById(R.id.btn_show_numbers);
 
-        // 人机对战状态行（入口已移入「实时分析」设置页，点击此处可随时打开设置）
+        // 人机对战：状态行 + 菜单下方两个开关（点击同色结束，异色切换）
         tvVsStatus = findViewById(R.id.tv_vs_status);
-        tvVsStatus.setOnClickListener(v -> showKataGoSettings());
+        btnVsAiBlack = findViewById(R.id.btn_vs_ai_black);
+        btnVsAiWhite = findViewById(R.id.btn_vs_ai_white);
+        btnVsAiBlack.setOnClickListener(v -> toggleVsByColor(true));
+        btnVsAiWhite.setOnClickListener(v -> toggleVsByColor(false));
+        updateVsStatus();
 
         // 摆子模式标签
         btnPlaceLabel = findViewById(R.id.btn_place_label);
@@ -633,12 +640,6 @@ import java.util.concurrent.atomic.AtomicInteger;
         Switch switchAutoAnalyze = view.findViewById(R.id.switch_auto_analyze);
         switchAutoAnalyze.setChecked(katagoPrefs.getBoolean(PREF_AUTO_ANALYZE, false));
 
-        // 人机对战：随时开关 + 随时任选一方（配置在此设置页，对战中可随时改选）
-        Switch switchVsPlay = view.findViewById(R.id.switch_vs_play);
-        RadioGroup rgVsColor = view.findViewById(R.id.rg_vs_color);
-        switchVsPlay.setChecked(vsMode);
-        rgVsColor.check(humanColor == GoBoard.BLACK ? R.id.rb_vs_black : R.id.rb_vs_white);
-
         // 死活模式开关
         Switch switchTsume = view.findViewById(R.id.switch_tsume_mode);
         switchTsume.setChecked(katagoPrefs.getBoolean(PREF_TSUME_MODE, false));
@@ -648,9 +649,6 @@ import java.util.concurrent.atomic.AtomicInteger;
                 .setPositiveButton(android.R.string.ok, (d, w) -> {
                     boolean auto = switchAutoAnalyze.isChecked();
                     boolean tsume = switchTsume.isChecked();
-                    boolean vsOn = switchVsPlay.isChecked();
-                    int vsHuman = rgVsColor.getCheckedRadioButtonId() == R.id.rb_vs_white
-                            ? GoBoard.WHITE : GoBoard.BLACK;
                     katagoPrefs.edit()
                             .putInt(PREF_MAX_VISITS, seekStrength.getProgress())
                             .putInt(PREF_MAX_TIME, clampTimeScale(seekTimeScale.getProgress()))
@@ -663,21 +661,12 @@ import java.util.concurrent.atomic.AtomicInteger;
                     autoAnalyze = auto;
                     // 立即把设置中的贴目同步到棋盘，使估算口径随之更新
                     board.setKomi((float) Double.parseDouble(katagoPrefs.getString(PREF_KOMI, "7.5")));
-                    // 人机对战设置即时生效：随时开/关、随时改选执子（默认不重置当前棋局）
-                    applyVsSettings(vsOn, vsHuman);
-                    if (vsMode) {
-                        // 对战期间：分析严格跟随「自动分析」开关，未开启则不自动分析
-                        if (autoAnalyze) {
-                            liveAnalysis = true;
-                            if (!aiThinking && !engineBusy) runAnalysis();
-                        } else {
-                            cancelLiveAnalysis();
-                        }
-                    } else if (autoAnalyze) {
+                    // 自动分析设置即时生效（对战开关已移至主菜单下方，不在此处处理）
+                    if (autoAnalyze) {
                         liveAnalysis = true;
-                        runAnalysis();
-                    } else if (liveAnalysis) {
-                        runAnalysis();
+                        if (!aiThinking && !engineBusy) runAnalysis();
+                    } else {
+                        cancelLiveAnalysis();
                     }
                 })
                 .setNegativeButton(android.R.string.cancel, null)
@@ -1870,7 +1859,17 @@ private void onShowNumbers() {
 
     // ==================== 人机对战 ====================
 
-    /** 由「实时分析」设置页应用人机对战配置：随时开/关、随时任选一方。 */
+    /** 主菜单下方两个开关：点「AI执黑/AI执白」开启对战；再点同色结束，点异色切换。 */
+    private void toggleVsByColor(boolean aiIsBlack) {
+        int wantedAi = aiIsBlack ? GoBoard.BLACK : GoBoard.WHITE;
+        if (vsMode && aiColor == wantedAi) {
+            exitVsMode(true);
+            return;
+        }
+        applyVsSettings(true, aiIsBlack ? GoBoard.WHITE : GoBoard.BLACK);
+    }
+
+    /** 应用人机对战配置：随时开/关、随时任选一方。 */
     private void applyVsSettings(boolean enabled, int human) {
         if (!enabled) {
             if (vsMode) exitVsMode(true);
@@ -1944,9 +1943,26 @@ private void onShowNumbers() {
         }
     }
 
-    /** 刷新人机对战状态行（入口在「实时分析」设置页） */
+    /** 刷新人机对战状态行，并同步菜单下方两个开关的高亮 */
     private void updateVsStatus() {
         if (tvVsStatus == null) return;
+        boolean blackOn = vsMode && aiColor == GoBoard.BLACK;
+        boolean whiteOn = vsMode && aiColor == GoBoard.WHITE;
+        // 激活按钮：深绿底 + 白字 + 白色棋子图标；未激活：白底描边 + 深色字/图标
+        if (btnVsAiBlack != null) {
+            btnVsAiBlack.setBackgroundResource(blackOn ? R.drawable.bg_vs_button_active : R.drawable.bg_vs_button);
+            btnVsAiBlack.setTextColor(blackOn ? android.graphics.Color.WHITE
+                    : getResources().getColor(R.color.text_primary));
+            btnVsAiBlack.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                    blackOn ? R.drawable.ic_stone_black_on : R.drawable.ic_stone_black, 0, 0, 0);
+        }
+        if (btnVsAiWhite != null) {
+            btnVsAiWhite.setBackgroundResource(whiteOn ? R.drawable.bg_vs_button_active : R.drawable.bg_vs_button);
+            btnVsAiWhite.setTextColor(whiteOn ? android.graphics.Color.WHITE
+                    : getResources().getColor(R.color.text_primary));
+            btnVsAiWhite.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                    whiteOn ? R.drawable.ic_stone_white_on : R.drawable.ic_stone_white, 0, 0, 0);
+        }
         if (!vsMode) {
             tvVsStatus.setText(R.string.vs_status_off);
             return;
@@ -2015,31 +2031,28 @@ private void onShowNumbers() {
                         komi, threads, false, tsumeMode, maxTimeSeconds);
                 if (myToken != vsToken || !vsMode || result == null) return;
 
-                // 取最佳着法：优先 order==0，其次第一条候选；无候选或坐标非法则虚手
-                KataGoEngine.AnalysisMove best = null;
-                for (KataGoEngine.AnalysisMove m : result.moves) {
-                    if (m.order == 0) { best = m; break; }
-                }
-                if (best == null && !result.moves.isEmpty()) best = result.moves.get(0);
-
-                final int[] xy = {-1, -1}; // (-1,-1) 表示虚手
-                if (best != null && best.x >= 0 && best.y >= 0
-                        && best.x < boardSize && best.y < boardSize
-                        && board.getBoard()[best.y][best.x] == GoBoard.EMPTY) {
-                    xy[0] = best.x;
-                    xy[1] = best.y;
-                }
+                // 候选着法按 order 升序排列：KataGo 的 moveInfos 通常已排好，
+                // 显式排序可保证「跳过禁着点后改下次优点」的顺序稳定。
+                final List<KataGoEngine.AnalysisMove> candidates =
+                        new ArrayList<>(result.moves);
+                java.util.Collections.sort(candidates,
+                        (a, b) -> Integer.compare(a.order, b.order));
 
                 runOnUiThread(() -> {
                     if (myToken != vsToken || !vsMode) return;
                     if (board.getCurrentPlayer() != aiColor) return;
-                    boolean ok;
-                    if (xy[0] < 0) {
+                    boolean ok = false;
+                    // KataGo 只收到 initialStones，不含「上一手提子形成的劫」等历史约束，
+                    // 因此可能推荐打劫/同形禁着点。placeStone 失败无副作用（不改棋盘、
+                    // 历史与行棋方），据此逐个跳过禁着点，改下引擎的次优点。
+                    for (KataGoEngine.AnalysisMove m : candidates) {
+                        if (m.x < 0 || m.y < 0 || m.x >= boardSize || m.y >= boardSize) continue; // 虚手候选
+                        if (board.placeStone(m.x, m.y)) { ok = true; break; }
+                    }
+                    if (!ok) {
+                        // 全部候选非法（或引擎只给 pass）→ 虚手，避免对战卡死
                         ok = board.placeStone(-1, -1);
                         Toast.makeText(MainActivity.this, R.string.vs_ai_pass, Toast.LENGTH_SHORT).show();
-                    } else {
-                        ok = board.placeStone(xy[0], xy[1]);
-                        if (!ok) ok = board.placeStone(-1, -1); // 兜底：非法点改虚手，避免对战卡死
                     }
                     boardView.setTerritoryMode(false);
                     boardView.refresh();
