@@ -36,6 +36,7 @@
 
     <!-- 图标 -->
     <color name="icon_color">#FFFFFF</color>
+    <color name="ic_launcher_background">#F5F0E6</color>
 
     <!-- 棋盘 -->
     <color name="board_background">#DEB887</color>
