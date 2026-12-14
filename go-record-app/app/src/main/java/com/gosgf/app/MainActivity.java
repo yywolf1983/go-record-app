@@ -101,8 +101,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
     // KataGo 引擎（随包内置）
     private KataGoEngine katagoEngine;
-    private boolean enginePrepared = false;
-    private Thread analysisThread = null; // 当前分析后台线程，用于生命周期安全回收
+    private volatile boolean enginePrepared = false; // 主线程/分析线程/AI线程/估算线程共享
+    private volatile Thread analysisThread = null; // 当前分析后台线程，用于生命周期安全回收
     private final AtomicInteger analysisEngineToken = new AtomicInteger(0); // 当前分析持有的引擎令牌
 
     // 估算：后台低算力校正用（与实时分析共用引擎，引擎忙则跳过校正）
@@ -114,8 +114,9 @@ import java.util.concurrent.atomic.AtomicInteger;
     private int scanToken = 0;
 
     // 最近一次引擎分析结果（以引擎计算、相对“当前行棋方”为准）
-    private double lastWinrate = -1;   // <0 表示尚无结果
-    private double lastScoreLead = 0;  // 当前行棋方领先子数（负=落后）
+    // 分析后台线程写、UI 线程读，volatile 保证可见性（double 的 volatile 读写在 JVM 上原子）
+    private volatile double lastWinrate = -1;   // <0 表示尚无结果
+    private volatile double lastScoreLead = 0;  // 当前行棋方领先子数（负=落后）
 
     // Sabaki 风格：实时分析开关（开启后在棋盘上持续显示最优几手）
     private boolean liveAnalysis = false;
@@ -128,7 +129,7 @@ import java.util.concurrent.atomic.AtomicInteger;
     private final AtomicInteger engineOwner = new AtomicInteger(0);
     private final AtomicInteger engineTokenSeq = new AtomicInteger(0);
     private volatile boolean engineBusy = false; // UI/估算侧的快速只读镜像，由 acquire/release 同步维护
-    private int analysisToken = 0; // 每次分析+1，棋盘变化时取消旧分析使其结果作废
+    private final AtomicInteger analysisToken = new AtomicInteger(0); // 每次分析+1，棋盘变化时取消旧分析使其结果作废
     private ValueAnimator liveBtnAnim;
     private Runnable liveTextRunnable;
     private int liveDot = 0;
@@ -532,7 +533,7 @@ import java.util.concurrent.atomic.AtomicInteger;
     /** 取消分析：清除棋盘标记并复位按钮（棋盘变化后调用，确保提示消失） */
     private void cancelLiveAnalysis() {
         // 无条件中止：使进行中的旧分析作废，避免旧结果回写新棋盘
-        analysisToken++;
+        analysisToken.incrementAndGet();
         liveAnalysis = false;
         stopLiveAnim();
         // 棋局已变化，旧分析结果失效，清除步数行末的胜率/优子
@@ -719,13 +720,16 @@ import java.util.concurrent.atomic.AtomicInteger;
     }
 
     /** 停止动画，恢复静态绿色按钮（必须在主线程执行，因涉及 View 动画） */
-    /** 等引擎空闲后再启动分析：每 150ms 重试，最多约 3 秒；全程不阻塞 UI 线程 */
+    /** 等引擎空闲后再启动分析：每 150ms 重试；上限覆盖 maxTime（最长 30s）+ 余量，全程不阻塞 UI 线程。
+     *  注：主路径已是「作废分析在 finally 主动接力」，此处仅作兜底。 */
     private void scheduleAnalysisWhenIdle(final int attempt) {
+        // 150ms/次，覆盖 maxTime 上界 30s 需 200 次，留余量取 220 次（约 33s）
+        final int maxAttempts = 220;
         scoreEstimateHandler.postDelayed(() -> {
             if (isFinishing() || isDestroyed()) return;
             if (!liveAnalysis) return;
             if (engineBusy) {
-                if (attempt < 20) scheduleAnalysisWhenIdle(attempt + 1);
+                if (attempt < maxAttempts) scheduleAnalysisWhenIdle(attempt + 1);
                 return;
             }
             runAnalysis();
@@ -765,15 +769,18 @@ import java.util.concurrent.atomic.AtomicInteger;
         if (engineToken == 0) return;
         analysisEngineToken.set(engineToken);
         startLiveAnim();
-        final int myToken = ++analysisToken; // 本次分析令牌，用于棋盘变化时丢弃旧结果
+        final int myToken = analysisToken.incrementAndGet(); // 本次分析令牌，用于棋盘变化时丢弃旧结果
 
         analysisThread = new Thread(() -> {
             List<AnalysisMark> marks = null;
+            final double[] resultStats = {-1, 0}; // [胜率, 目差]；仅当 token 有效时提交到全局字段
             try {
                 if (katagoEngine == null) katagoEngine = new KataGoEngine();
+                // 原子 check-then-prepare：与分析/AI/估算线程并发时也不会重复 initialize()。
+                // enginePrepared 仅为 UI 侧快速判断， natives 侧的 initialized 才是权威。
                 if (!enginePrepared) {
                     String modelPath = katagoPrefs.getString(PREF_MODEL_PATH, "");
-                    String err = katagoEngine.prepare(this, modelPath);
+                    String err = katagoEngine.ensurePrepared(this, modelPath);
                     if (err != null) {
                         Log_e("prepare 失败: " + err, null);
                         final String finalErr = err;
@@ -810,9 +817,9 @@ import java.util.concurrent.atomic.AtomicInteger;
                 AnalysisResult result = katagoEngine.analyze(boardState, boardSize, maxVisits, who,
                         komi, threads, includePolicy, tsumeMode, maxTimeSeconds);
 
-                // 保存引擎计算结果（以引擎为准，相对当前行棋方），用于步数行末显示
-                lastWinrate = result.rootWinrate;
-                lastScoreLead = result.rootScoreLead;
+                // 暂存引擎计算结果，仅在 token 有效时于主线程提交，避免作废的旧局面结果污染显示
+                resultStats[0] = result.rootWinrate;
+                resultStats[1] = result.rootScoreLead;
 
                 // 只取最优 N 手，像 Sabaki 一样只在棋盘上给出最优的几个步子
                 marks = new ArrayList<>();
@@ -832,7 +839,7 @@ import java.util.concurrent.atomic.AtomicInteger;
                 stopLiveAnim();
                 // 若期间棋盘已变化（令牌不一致），丢弃旧局面的结果，保持提示消失
                 final List<AnalysisMark> finalMarks = marks;
-                if (myToken == analysisToken) {
+                if (myToken == analysisToken.get()) {
                     runOnUiThread(() -> {
                         // 过滤当前局面下无法落子的候选点（打劫立即回提、自杀、全局同形），
                         // 避免棋盘提示与实际可落子位置不一致
@@ -846,10 +853,24 @@ import java.util.concurrent.atomic.AtomicInteger;
                         }
                         if (legalMarks != null) boardView.setAnalysisMarks(legalMarks);
                         else boardView.clearAnalysisMarks();
+                        // 仅在结果有效时提交胜率/目差到全局字段（此时必在主线程，安全）
+                        lastWinrate = resultStats[0];
+                        lastScoreLead = resultStats[1];
                         // 刷新步数行末的胜率/优子（以引擎结果为准）
                         int cur = board.getCurrentMoveIndex();
                         String pl = board.getCurrentPlayer() == GoBoard.BLACK ? "黑方" : "白方";
                         moveCountText.setText("步数: " + cur + " " + pl + buildAnalysisSuffix());
+                    });
+                } else {
+                    // 局面在本次分析期间变化（令牌失配），旧结果已丢弃。
+                    // 主动接力分析最新局面：不依赖 scheduleAnalysisWhenIdle 的固定轮询窗口
+                    // （该窗口可能小于 maxTime，导致长思考后新局面再也不分析）。
+                    // 引擎已在本 finally 开头释放，runAnalysis 内部会再查 engineBusy/令牌，安全。
+                    runOnUiThread(() -> {
+                        if (liveAnalysis && autoAnalyze && !vsMode
+                                && !isFinishing() && !isDestroyed()) {
+                            runAnalysis();
+                        }
                     });
                 }
                 if (Thread.currentThread() == analysisThread) analysisThread = null;
@@ -867,8 +888,10 @@ import java.util.concurrent.atomic.AtomicInteger;
     private void stopAnalysisAndWait() {
         Thread t = analysisThread;
         if (t != null && t.isAlive() && t != Thread.currentThread()) {
+            // 等待窗口覆盖当前 maxTime（最长 30s）+ 余量，确保 native 分析结束后再 close，
+            // 避免 closeEngine 阻塞在 NATIVE_LOCK 上遗留竞态。仅在模型切换后台线程调用，不阻塞 UI。
             try {
-                t.join(3000);
+                t.join((long) readMaxTimeSeconds() * 1000 + 2000);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
@@ -1092,7 +1115,7 @@ import java.util.concurrent.atomic.AtomicInteger;
             // 局面已变：作废旧分析结果、清除标记。
             // 对战期间分析严格跟随「自动分析」开关：未开启则落子后不再自动分析；
             // 用户手动点「实时分析」只对当前局面生效一次。
-            analysisToken++;
+            analysisToken.incrementAndGet();
             stopLiveAnim();
             lastWinrate = -1;
             lastScoreLead = 0;
@@ -2347,7 +2370,7 @@ private void onDeleteBranch() {
     /**
      * 后台引擎估算校正：用比实时分析更高（受 2 秒预算封顶）的 visits 跑一次 KataGo scoring，
      * 回来刷新弹窗「领先目数」为引擎值（标注"引擎估算"）。仍为估算、不弹精算窗。
-     * 引擎忙时短等（最多 ~500ms）以争取计算机会；拿不到则保留启发式结果。
+     * 引擎忙时短等（最多 ~1500ms）以争取计算机会；拿不到则保留启发式结果。
      */
     private void runEstimateRefresh(final double komi, final boolean blackToMove) {
         if (katagoEngine == null || !enginePrepared) return;
@@ -2362,9 +2385,11 @@ private void onDeleteBranch() {
         final boolean tsumeMode = katagoPrefs.getBoolean(PREF_TSUME_MODE, false);
 
         new Thread(() -> {
-            // 引擎忙时短等，争取一次真正的计算机会（不阻塞 UI）
+            // 引擎忙时短等，争取一次真正的计算机会（不阻塞 UI）。
+            // 上限 1500ms：兼顾弹窗响应速度与拿到引擎结果的概率；同时若已被新估算取代
+            // （token 失配）立即放弃，避免弹窗关闭后仍空等。
             long waited = 0;
-            while (engineBusy && waited < 500) {
+            while (engineBusy && waited < 1500 && token == estimateToken) {
                 try { Thread.sleep(50); waited += 50; } catch (InterruptedException ignored) { break; }
             }
             final double[] correction = {-1}; // -1 表示不可用
@@ -2571,7 +2596,7 @@ private void saveFile(Uri uri) {
         // 因此无需在 UI 线程 join 等待。此前 join(3s) + closeEngine() 在 maxTime 最长 30s
         // 的场景下会阻塞 UI 线程等待 native 锁，造成 ANR。
         vsToken++;
-        analysisToken++;
+        analysisToken.incrementAndGet();
         aiThinking = false;
         aiMoveThread = null;
         stopLiveAnim();
