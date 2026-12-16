@@ -26,22 +26,29 @@
         android:textSize="13sp"
         android:textColor="@color/text_secondary" />
 
+    <TextView
+        android:id="@+id/tv_model_path"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:ellipsize="middle"
+        android:singleLine="true"
+        android:textSize="12sp"
+        android:textColor="@color/text_primary" />
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:layout_marginTop="2dp">
+        android:layout_marginTop="4dp">
 
-        <TextView
-            android:id="@+id/tv_model_path"
-            android:layout_width="0dp"
+        <Button
+            android:id="@+id/btn_model_download"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:ellipsize="middle"
-            android:singleLine="true"
-            android:textSize="12sp"
-            android:textColor="@color/text_primary" />
+            android:text="@string/katago_model_download"
+            android:textSize="12sp" />
 
         <Button
             android:id="@+id/btn_model_select"

@@ -142,6 +142,12 @@ import java.util.concurrent.atomic.AtomicInteger;
     private static final String PREF_KOMI = "katago_komi";
     private static final String PREF_THREADS = "katago_threads";
     private static final String PREF_MODEL_PATH = "katago_model_path"; // 用户选定的模型绝对路径
+
+    // 默认模型下载地址（KataGo kata1-b15c192，适合手机 EIGEN 后端）
+    private static final String DEFAULT_MODEL_URL =
+            "https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-b15c192-s1672170752-d466197061.txt.gz";
+    private static final String DEFAULT_MODEL_FILENAME = "kata1-b15c192-s1672170752-d466197061.txt.gz";
+    private volatile boolean modelDownloadCancelled = false;
     private static final String PREF_AUTO_ANALYZE = "katago_auto_analyze"; // 全自动分析开关
     /** 死活模式:dynamicPlayoutDoublingAdvantageCapPerOppLead=0.0, 不随优势降搜索量 */
     private static final String PREF_TSUME_MODE = "katago_tsume_mode";
@@ -439,7 +445,158 @@ import java.util.concurrent.atomic.AtomicInteger;
         } catch (Exception ignored) {}
         return name != null ? name : "";
     }
-    
+
+    /** 下载默认模型到应用私有目录 */
+    private void downloadDefaultModel(View settingsView) {
+        modelDownloadCancelled = false;
+        File dest = new File(getFilesDir(), DEFAULT_MODEL_FILENAME);
+
+        // 进度弹窗
+        TextView tvProgress = new TextView(this);
+        tvProgress.setPadding(48, 32, 48, 16);
+        tvProgress.setTextSize(13);
+        tvProgress.setTextColor(getResources().getColor(R.color.text_primary));
+        tvProgress.setText(getString(R.string.katago_model_downloading, "0 B", "?"));
+
+        AlertDialog progressDialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.katago_model_download)
+                .setView(tvProgress)
+                .setNegativeButton(R.string.katago_model_download_cancel, (d, w) -> {
+                    modelDownloadCancelled = true;
+                })
+                .setCancelable(false)
+                .create();
+        progressDialog.show();
+
+        // 禁用设置页下载按钮防止重复点击
+        View downloadBtn = settingsView.findViewById(R.id.btn_model_download);
+        View selectBtn = settingsView.findViewById(R.id.btn_model_select);
+        if (downloadBtn != null) downloadBtn.setEnabled(false);
+        if (selectBtn != null) selectBtn.setEnabled(false);
+
+        new Thread(() -> {
+            java.net.HttpURLConnection conn = null;
+            File tmpFile = new File(getFilesDir(), DEFAULT_MODEL_FILENAME + ".downloading");
+            long totalSize = -1;
+            long downloaded = 0;
+            try {
+                java.net.URL url = new java.net.URL(DEFAULT_MODEL_URL);
+                conn = (java.net.HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(15000);
+                conn.setRequestMethod("GET");
+                conn.connect();
+
+                int response = conn.getResponseCode();
+                if (response != 200) {
+                    throw new IOException("HTTP " + response);
+                }
+
+                totalSize = conn.getContentLengthLong();
+                if (totalSize <= 0) totalSize = -1;
+
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(tmpFile)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    long lastUpdate = 0;
+                    while ((n = in.read(buf)) > 0) {
+                        if (modelDownloadCancelled) {
+                            throw new IOException("已取消");
+                        }
+                        fos.write(buf, 0, n);
+                        downloaded += n;
+                        // 每 300ms 更新一次 UI
+                        long now = System.currentTimeMillis();
+                        if (now - lastUpdate > 300) {
+                            final long d = downloaded;
+                            final long t = totalSize;
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    tvProgress.setText(getString(R.string.katago_model_downloading,
+                                            formatSize(d), t > 0 ? formatSize(t) : "?"));
+                                }
+                            });
+                            lastUpdate = now;
+                        }
+                    }
+                }
+
+                if (modelDownloadCancelled) {
+                    tmpFile.delete();
+                    return;
+                }
+
+                // 下载完成：原子重命名
+                if (dest.exists()) dest.delete();
+                if (!tmpFile.renameTo(dest)) {
+                    // rename 失败，手动复制
+                    try (InputStream in = new java.io.FileInputStream(tmpFile);
+                         FileOutputStream fos = new FileOutputStream(dest)) {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+                    }
+                    tmpFile.delete();
+                }
+
+                final String modelPath = dest.getAbsolutePath();
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    progressDialog.dismiss();
+                    Toast.makeText(MainActivity.this, R.string.katago_model_download_done, Toast.LENGTH_SHORT).show();
+
+                    // 保存模型路径并刷新引擎（与 importModelFile 相同流程）
+                    katagoPrefs.edit().putString(PREF_MODEL_PATH, modelPath).apply();
+                    vsToken++;
+                    aiThinking = false;
+                    clearEngineOwner();
+                    if (modelPathText != null) {
+                        modelPathText.setText(dest.getName());
+                    }
+                    // 刷新设置页按钮
+                    if (downloadBtn != null) downloadBtn.setEnabled(true);
+                    if (selectBtn != null) selectBtn.setEnabled(true);
+
+                    new Thread(() -> {
+                        stopAnalysisAndWait();
+                        if (katagoEngine != null) katagoEngine.closeEngine();
+                        katagoEngine = null;
+                        enginePrepared = false;
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            if (liveAnalysis) runAnalysis();
+                        });
+                    }, "EngineReload").start();
+                });
+
+            } catch (Exception e) {
+                Log.e("KataGoDownload", "下载模型失败", e);
+                final String err = e.getMessage();
+                tmpFile.delete();
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    progressDialog.dismiss();
+                    if (downloadBtn != null) downloadBtn.setEnabled(true);
+                    if (selectBtn != null) selectBtn.setEnabled(true);
+                    Toast.makeText(MainActivity.this,
+                            getString(R.string.katago_model_download_failed, err),
+                            Toast.LENGTH_LONG).show();
+                });
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "KataGoModelDownload").start();
+    }
+
+    /** 格式化字节数为人类可读的字符串 */
+    private static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024));
+        return String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024 * 1024));
+    }
+
     private void initButtons() {
         // 工具栏按钮
         btnNew = findViewById(R.id.btn_new);
@@ -579,6 +736,21 @@ import java.util.concurrent.atomic.AtomicInteger;
             // 避免系统按扩展名/MIME 过滤掉 .txt.gz 这类文件。
             intent.setType("*/*");
             modelPickerLauncher.launch(intent);
+        });
+
+        // 下载默认模型按钮
+        view.findViewById(R.id.btn_model_download).setOnClickListener(v -> {
+            if (!curModel.isEmpty() && new File(curModel).exists()) {
+                // 已有模型：提示用户是否覆盖
+                new AlertDialog.Builder(this)
+                        .setTitle(R.string.katago_model_download)
+                        .setMessage(R.string.katago_model_already_set)
+                        .setPositiveButton(android.R.string.ok, (d, w) -> downloadDefaultModel(view))
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show();
+            } else {
+                downloadDefaultModel(view);
+            }
         });
 
         // 分析强度（默认低档 100 visits：EIGEN 纯 CPU 下保证 AGM H6 等低端机可秒级返回）

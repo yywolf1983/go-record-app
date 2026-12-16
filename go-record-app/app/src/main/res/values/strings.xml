@@ -69,6 +69,12 @@
     <string name="katago_model_select">选择模型…</string>
     <string name="katago_model_not_set">未选择（请在任意目录选择 .bin.gz 模型）</string>
     <string name="katago_model_copied">模型已复制到应用目录</string>
+    <string name="katago_model_download">下载默认模型</string>
+    <string name="katago_model_downloading">正在下载默认模型… %1$s / %2$s</string>
+    <string name="katago_model_download_done">默认模型下载完成</string>
+    <string name="katago_model_download_failed">下载失败：%1$s</string>
+    <string name="katago_model_download_cancel">取消下载</string>
+    <string name="katago_model_already_set">已有模型，覆盖下载默认模型？</string>
     <string name="menu_engine_live_off">实时分析</string>
     <string name="menu_engine_live_on">分析中</string>
     <string name="engine_title">KataGo 分析</string>
