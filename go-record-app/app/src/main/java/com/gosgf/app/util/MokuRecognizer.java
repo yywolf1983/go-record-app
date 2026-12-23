@@ -253,14 +253,57 @@ public class MokuRecognizer {
                     scaledCorners[2][0], scaledCorners[2][1],
                     scaledCorners[3][0], scaledCorners[3][1]));
 
-        // 角点精校准统一在 postprocess 主路径执行(那里有模型角点检测结果):
-        // 模型自带角点吸附优先,Harris 图像特征兜底。
+        // 透视校正：先把棋盘拉正成正视图再推理，模型看到的是无变形的正棋盘，
+        // 白棋对比度和边缘细节显著提升。warpQuad 输出正方形，交叉点分布均匀。
+        Bitmap warped = Perspective.warpQuad(bitmap, scaledCorners, 1280);
+        if (warped != null) {
+            Log.i(TAG, "透视校正完成: " + warped.getWidth() + "x" + warped.getHeight());
+            // 正视图四角 = 正方形四角
+            float[][] rectCorners = new float[][]{
+                    {0f, 0f}, {1279f, 0f}, {1279f, 1279f}, {0f, 1279f}};
+            PreprocessResult pp = preprocess(warped, warped.getWidth(), warped.getHeight());
+            float[][] out = runInference(pp.input);
+            RecognitionResult result = postprocessWithTTA(out, warped, pp,
+                    warped.getWidth(), warped.getHeight(), threshold, false, rs, rectCorners);
+            // 把正视图结果的 corners 映射回原图坐标系（便于 UI 显示）
+            result.corners = scaledCorners;
+            warped.recycle();
+            return maybeRetryWarped(rawBitmap, bitmap, scaledCorners, result, threshold, rs);
+        }
+
+        // warp 失败兜底：走原有流程（模型自动角点检测）
+        Log.w(TAG, "透视校正失败，回退到原图推理");
         PreprocessResult pp1 = preprocess(bitmap, srcW, srcH);
         float[][] out1 = runInference(pp1.input);
         RecognitionResult rr = postprocessWithTTA(out1, bitmap, pp1, srcW, srcH, threshold,
                 false, rs, scaledCorners);
-        // 重试传原始角点(未缩放):重试路径内部会再做一次同比例缩放,避免二次缩放错位
         return maybeRetry(rawBitmap, rr, threshold, rs, corners);
+    }
+
+    /** 透视校正版低阈值重试：warp 后再低阈值推理 */
+    private RecognitionResult maybeRetryWarped(Bitmap rawBitmap, Bitmap scaledBitmap,
+                                                float[][] scaledCorners,
+                                                RecognitionResult result, float threshold,
+                                                RecognitionSettings rs) throws Exception {
+        if (threshold > LOW_RETRY_THRESHOLD
+                && result != null
+                && result.blackCount + result.whiteCount == 0) {
+            Log.w(TAG, "高阈值(" + threshold + ")未识别到任何棋子，透视校正低阈值重试");
+            Bitmap warped = Perspective.warpQuad(scaledBitmap, scaledCorners, 1280);
+            if (warped != null) {
+                float[][] rectCorners = new float[][]{
+                        {0f, 0f}, {1279f, 0f}, {1279f, 1279f}, {0f, 1279f}};
+                PreprocessResult pp = preprocess(warped, warped.getWidth(), warped.getHeight());
+                float[][] out = runInference(pp.input);
+                RecognitionResult retry = postprocessWithTTA(out, warped, pp,
+                        warped.getWidth(), warped.getHeight(), LOW_RETRY_THRESHOLD,
+                        false, rs, rectCorners);
+                retry.corners = scaledCorners;
+                warped.recycle();
+                return retry;
+            }
+        }
+        return result;
     }
 
     /**

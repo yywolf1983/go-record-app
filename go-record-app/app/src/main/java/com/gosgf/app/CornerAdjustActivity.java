@@ -43,6 +43,54 @@ public class CornerAdjustActivity extends AppCompatActivity {
     private TextView tvHint;
     private Uri inputUri;
     private Bitmap bitmap;
+    private com.gosgf.app.util.MokuRecognizer mokuRecognizer;
+
+    /**
+     * 自动运行模型角点检测：在后台用 MokuRecognizer.detectCorners 跑出棋盘四角，
+     * 直接作为初始角点位置显示给用户，用户只需微调即可。
+     * 检测失败时回退到默认居中矩形。
+     */
+    private void autoDetectCorners() {
+        tvHint.setVisibility(View.VISIBLE);
+        tvHint.setText("正在自动识别棋盘角点…");
+        new Thread(() -> {
+            float[][] detected = null;
+            try {
+                // 复用 MainActivity 的模型加载路径（assets → cache）
+                java.io.File cacheFile = new java.io.File(getCacheDir(), "moku.onnx");
+                if (!cacheFile.exists() || cacheFile.length() == 0) {
+                    try (java.io.InputStream is = getAssets().open("moku.onnx");
+                         java.io.FileOutputStream fos = new java.io.FileOutputStream(cacheFile)) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
+                    }
+                }
+                mokuRecognizer = new com.gosgf.app.util.MokuRecognizer();
+                mokuRecognizer.init(cacheFile.getAbsolutePath());
+                com.gosgf.app.util.RecognitionSettings rs =
+                        com.gosgf.app.util.RecognitionSettings.load(this);
+                detected = mokuRecognizer.detectCorners(bitmap, rs);
+            } catch (Exception e) {
+                Log.w(TAG, "自动角点检测失败，回退默认矩形: " + e.getMessage());
+            } finally {
+                if (mokuRecognizer != null) {
+                    mokuRecognizer.close();
+                    mokuRecognizer = null;
+                }
+            }
+            final float[][] corners = detected;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (corners != null) {
+                    cornerAdjustView.setCorners(corners);
+                    tvHint.setText("已自动识别棋盘角点，可拖拽微调");
+                } else {
+                    tvHint.setText("请手动拖拽四个角点对齐棋盘四角");
+                }
+            });
+        }).start();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -86,8 +134,8 @@ public class CornerAdjustActivity extends AppCompatActivity {
             bitmap = bmp;
             runOnUiThread(() -> {
                 cornerAdjustView.setBitmap(bitmap);
-                // 不做自动角点识别, 直接显示默认四角, 由用户手动拖拽对齐棋盘四角
-                tvHint.setVisibility(View.VISIBLE);
+                // 自动跑一次模型角点检测，作为初始角点位置；失败则回退默认矩形
+                autoDetectCorners();
             });
         }).start();
 

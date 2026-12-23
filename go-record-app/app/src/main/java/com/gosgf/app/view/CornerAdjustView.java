@@ -19,15 +19,27 @@ import android.view.View;
  * {@link #getCorners()} 返回原图像素坐标的四角。
  */
 public class CornerAdjustView extends View {
-    private static final float HANDLE_RADIUS = 28f;
-    private static final float TOUCH_TOLERANCE = 60f;
+    private static final float HANDLE_RADIUS = 56f;
+    private static final float TOUCH_TOLERANCE = 100f;
     /** 手柄往内(四边形中心方向)偏移的距离, 避免手指挡住棋盘边线 */
-    private static final float HANDLE_OFFSET = 96f;
+    private static final float HANDLE_OFFSET = 240f;
+    /** 放大镜半径（屏幕像素） */
+    private static final float MAGNIFIER_RADIUS = 100f;
+    /** 放大镜放大倍数 */
+    private static final float MAGNIFIER_ZOOM = 3.0f;
+    /** 放大镜边框 */
+    private static final float MAGNIFIER_BORDER = 4f;
 
     private Bitmap bitmap;
     private final Matrix displayMatrix = new Matrix();
     private final Matrix invertMatrix = new Matrix();
     private int viewW, viewH;
+
+    // 用户缩放/平移（叠加在 displayMatrix 之上）
+    private float userZoom = 1f;          // 用户捏合缩放倍数
+    private float userPanX = 0f;           // 用户平移 X（屏幕像素）
+    private float userPanY = 0f;           // 用户平移 Y
+    private final Matrix userMatrix = new Matrix();  // displayMatrix * userMatrix
 
     /** 四角(屏幕坐标): TL, TR, BR, BL — 实际角点位置, 边框/遮罩/H均以此为准 */
     private final PointF[] handles = new PointF[4];
@@ -35,11 +47,28 @@ public class CornerAdjustView extends View {
     private float lastTouchX, lastTouchY;
     private boolean cornersReady = false;
 
+    // 捏合缩放状态
+    private boolean pinchActive = false;
+    private float pinchStartDist = 0f;
+    private float pinchStartZoom = 1f;
+    private float pinchStartMidX, pinchStartMidY;
+    private float pinchStartPanX, pinchStartPanY;
+
+    // 拖拽放大镜状态
+    private float magnifierX = 0f;  // 放大镜中心屏幕坐标
+    private float magnifierY = 0f;
+    private boolean showMagnifier = false;
+
     private final Paint maskPaint = new Paint();
     private final Paint borderPaint = new Paint();
     private final Paint handlePaint = new Paint();
+    private final Paint handleStrokePaint = new Paint();
     private final Paint labelPaint = new Paint();
     private final Paint linkPaint = new Paint();
+    private final Paint magnifierBorderPaint = new Paint();
+    private final Paint magnifierCrosshairPaint = new Paint();
+    private final android.graphics.Rect magnifierSrcRect = new android.graphics.Rect();
+    private final android.graphics.RectF magnifierDstRect = new android.graphics.RectF();
 
     public CornerAdjustView(Context context) {
         this(context, null);
@@ -63,12 +92,18 @@ public class CornerAdjustView extends View {
         borderPaint.setStrokeWidth(3f);
         borderPaint.setAntiAlias(true);
 
-        handlePaint.setColor(Color.argb(120, 255, 255, 255));
+        handlePaint.setColor(Color.argb(220, 76, 175, 80));
         handlePaint.setStyle(Paint.Style.FILL);
         handlePaint.setAntiAlias(true);
 
+        // 手柄深色描边（更清晰）
+        handleStrokePaint.setColor(Color.argb(255, 40, 100, 40));
+        handleStrokePaint.setStyle(Paint.Style.STROKE);
+        handleStrokePaint.setStrokeWidth(3f);
+        handleStrokePaint.setAntiAlias(true);
+
         labelPaint.setColor(Color.WHITE);
-        labelPaint.setTextSize(28f);
+        labelPaint.setTextSize(48f);
         labelPaint.setAntiAlias(true);
         labelPaint.setTextAlign(Paint.Align.CENTER);
 
@@ -78,6 +113,18 @@ public class CornerAdjustView extends View {
         linkPaint.setStrokeWidth(2f);
         linkPaint.setAntiAlias(true);
         linkPaint.setPathEffect(new android.graphics.DashPathEffect(new float[]{10f, 6f}, 0));
+
+        // 放大镜边框
+        magnifierBorderPaint.setColor(Color.WHITE);
+        magnifierBorderPaint.setStyle(Paint.Style.STROKE);
+        magnifierBorderPaint.setStrokeWidth(MAGNIFIER_BORDER);
+        magnifierBorderPaint.setAntiAlias(true);
+
+        // 放大镜中心十字线
+        magnifierCrosshairPaint.setColor(Color.argb(220, 76, 175, 80));
+        magnifierCrosshairPaint.setStyle(Paint.Style.STROKE);
+        magnifierCrosshairPaint.setStrokeWidth(3f);
+        magnifierCrosshairPaint.setAntiAlias(true);
 
         for (int i = 0; i < 4; i++) handles[i] = new PointF(0, 0);
     }
@@ -119,7 +166,7 @@ public class CornerAdjustView extends View {
             pts[i * 2] = corners[i][0];
             pts[i * 2 + 1] = corners[i][1];
         }
-        displayMatrix.mapPoints(pts);
+        userMatrix.mapPoints(pts);
         for (int i = 0; i < 4; i++) {
             handles[i].set(pts[i * 2], pts[i * 2 + 1]);
         }
@@ -149,7 +196,18 @@ public class CornerAdjustView extends View {
         displayMatrix.reset();
         displayMatrix.setScale(scale, scale);
         displayMatrix.postTranslate(dx, dy);
-        displayMatrix.invert(invertMatrix);
+        updateUserMatrix();
+    }
+
+    /** 叠加用户缩放/平移：image → screen = userMatrix * displayMatrix */
+    private void updateUserMatrix() {
+        // userMatrix: 先缩放（以视图中心为锚点），再平移
+        userMatrix.reset();
+        userMatrix.postScale(userZoom, userZoom, viewW / 2f, viewH / 2f);
+        userMatrix.postTranslate(userPanX, userPanY);
+        // 组合：image → displayMatrix → userMatrix → screen
+        userMatrix.postConcat(displayMatrix);
+        userMatrix.invert(invertMatrix);
     }
 
     /** 默认四角: 直接放在手机屏幕(视图)正中间, 按视图较短边比例确定窗口大小 */
@@ -177,7 +235,7 @@ public class CornerAdjustView extends View {
         super.onDraw(canvas);
         if (bitmap == null) return;
 
-        canvas.drawBitmap(bitmap, displayMatrix, null);
+        canvas.drawBitmap(bitmap, userMatrix, null);
 
         // 半透明遮罩(四边形外)
         Path maskPath = new Path();
@@ -210,10 +268,68 @@ public class CornerAdjustView extends View {
             float[] hp = getHandlePos(i);
             // 虚线连接(实际角点 → 手柄)
             canvas.drawLine(handles[i].x, handles[i].y, hp[0], hp[1], linkPaint);
-            // 偏移手柄(白色半透明大圆 + 标签)
+            // 偏移手柄(绿色实心圆 + 深色描边 + 标签)
             canvas.drawCircle(hp[0], hp[1], HANDLE_RADIUS, handlePaint);
-            canvas.drawText(labels[i], hp[0], hp[1] + 10f, labelPaint);
+            canvas.drawCircle(hp[0], hp[1], HANDLE_RADIUS, handleStrokePaint);
+            canvas.drawText(labels[i], hp[0], hp[1] + 16f, labelPaint);
         }
+
+        // 拖拽放大镜
+        if (showMagnifier) {
+            drawMagnifier(canvas);
+        }
+    }
+
+    /** 绘制拖拽放大镜：显示实际角点（边线交汇处）周围的放大图 */
+    private void drawMagnifier(Canvas canvas) {
+        if (draggingHandle < 0 || draggingHandle >= 4) return;
+        // 放大镜内容中心 = 实际角点位置（边线交汇处）
+        PointF corner = handles[draggingHandle];
+        // 放大镜显示位置：在手指上方，避免被挡住
+        float cx = magnifierX;
+        float cy = magnifierY - MAGNIFIER_RADIUS * 1.8f;
+        // 边界检查
+        cx = clamp(cx, MAGNIFIER_RADIUS, viewW - MAGNIFIER_RADIUS);
+        cy = clamp(cy, MAGNIFIER_RADIUS, viewH - MAGNIFIER_RADIUS);
+
+        // 计算源图区域：以实际角点为中心（不是手指位置）
+        float[] imgPt = new float[]{corner.x, corner.y};
+        invertMatrix.mapPoints(imgPt);
+        float imgCx = imgPt[0];
+        float imgCy = imgPt[1];
+        float srcHalf = (MAGNIFIER_RADIUS / MAGNIFIER_ZOOM) / userZoom;
+        magnifierSrcRect.set(
+                (int)(imgCx - srcHalf), (int)(imgCy - srcHalf),
+                (int)(imgCx + srcHalf), (int)(imgCy + srcHalf));
+        magnifierDstRect.set(cx - MAGNIFIER_RADIUS, cy - MAGNIFIER_RADIUS,
+                cx + MAGNIFIER_RADIUS, cy + MAGNIFIER_RADIUS);
+
+        // 裁剪成圆形
+        Path circlePath = new Path();
+        circlePath.addCircle(cx, cy, MAGNIFIER_RADIUS, Path.Direction.CW);
+        canvas.save();
+        canvas.clipPath(circlePath);
+        Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        canvas.drawBitmap(bitmap, magnifierSrcRect, magnifierDstRect, bmpPaint);
+        canvas.restore();
+
+        // 圆形边框
+        canvas.drawCircle(cx, cy, MAGNIFIER_RADIUS, magnifierBorderPaint);
+        // 放大镜内辅助线：十字 + 四分线
+        canvas.drawLine(cx - MAGNIFIER_RADIUS, cy, cx + MAGNIFIER_RADIUS, cy, magnifierCrosshairPaint);
+        canvas.drawLine(cx, cy - MAGNIFIER_RADIUS, cx, cy + MAGNIFIER_RADIUS, magnifierCrosshairPaint);
+        // 四分线（虚线，辅助判断）
+        Paint quarterPaint = new Paint(magnifierCrosshairPaint);
+        quarterPaint.setColor(Color.argb(80, 76, 175, 80));
+        quarterPaint.setStrokeWidth(1f);
+        canvas.drawLine(cx - MAGNIFIER_RADIUS / 2, cy - MAGNIFIER_RADIUS / 2,
+                cx + MAGNIFIER_RADIUS / 2, cy - MAGNIFIER_RADIUS / 2, quarterPaint);
+        canvas.drawLine(cx - MAGNIFIER_RADIUS / 2, cy + MAGNIFIER_RADIUS / 2,
+                cx + MAGNIFIER_RADIUS / 2, cy + MAGNIFIER_RADIUS / 2, quarterPaint);
+        canvas.drawLine(cx - MAGNIFIER_RADIUS / 2, cy - MAGNIFIER_RADIUS / 2,
+                cx - MAGNIFIER_RADIUS / 2, cy + MAGNIFIER_RADIUS / 2, quarterPaint);
+        canvas.drawLine(cx + MAGNIFIER_RADIUS / 2, cy - MAGNIFIER_RADIUS / 2,
+                cx + MAGNIFIER_RADIUS / 2, cy + MAGNIFIER_RADIUS / 2, quarterPaint);
     }
 
     /** 返回原图像素坐标的四角(顺序 TL→TR→BR→BL) */
@@ -235,13 +351,65 @@ public class CornerAdjustView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        // 处理多指（捏合缩放）
+        if (event.getPointerCount() == 2) {
+            pinchActive = true;
+            showMagnifier = false;
+            draggingHandle = -1;
+            float x0 = event.getX(0), y0 = event.getY(0);
+            float x1 = event.getX(1), y1 = event.getY(1);
+            float dist = (float) Math.hypot(x1 - x0, y1 - y0);
+            float midX = (x0 + x1) / 2f;
+            float midY = (y0 + y1) / 2f;
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_DOWN:
+                    pinchStartDist = dist;
+                    pinchStartZoom = userZoom;
+                    pinchStartMidX = midX;
+                    pinchStartMidY = midY;
+                    pinchStartPanX = userPanX;
+                    pinchStartPanY = userPanY;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (pinchStartDist > 0) {
+                        userZoom = clamp(pinchStartZoom * dist / pinchStartDist, 0.5f, 8f);
+                        // 以双指中点为锚点平移
+                        userPanX = pinchStartPanX + (midX - pinchStartMidX);
+                        userPanY = pinchStartPanY + (midY - pinchStartMidY);
+                        updateUserMatrix();
+                        invalidate();
+                    }
+                    break;
+                case MotionEvent.ACTION_POINTER_UP:
+                    pinchActive = false;
+                    break;
+            }
+            return true;
+        }
+
+        if (pinchActive) {
+            // 捏合刚结束，跳过本次单指事件
+            if (event.getActionMasked() == MotionEvent.ACTION_UP
+                    || event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                pinchActive = false;
+                invalidate();
+            }
+            return true;
+        }
+
+        // 单指：拖拽角点 / 整体平移
         float x = event.getX();
         float y = event.getY();
-        switch (event.getAction()) {
+        switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 draggingHandle = findHandle(x, y);
                 lastTouchX = x;
                 lastTouchY = y;
+                showMagnifier = (draggingHandle >= 0 && draggingHandle < 4);
+                magnifierX = x;
+                magnifierY = y;
+                invalidate();
                 return true;
             case MotionEvent.ACTION_MOVE:
                 if (draggingHandle >= 0 && draggingHandle < 4) {
@@ -252,6 +420,8 @@ public class CornerAdjustView extends View {
                     handles[draggingHandle].y = clamp(handles[draggingHandle].y + dy, 0, viewH);
                     lastTouchX = x;
                     lastTouchY = y;
+                    magnifierX = x;
+                    magnifierY = y;
                     invalidate();
                 } else if (draggingHandle == -2) {
                     float dx = x - lastTouchX;
@@ -265,6 +435,8 @@ public class CornerAdjustView extends View {
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 draggingHandle = -1;
+                showMagnifier = false;
+                invalidate();
                 return true;
         }
         return false;
