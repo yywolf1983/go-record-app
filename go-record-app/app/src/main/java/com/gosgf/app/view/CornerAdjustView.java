@@ -21,8 +21,8 @@ import android.view.View;
 public class CornerAdjustView extends View {
     private static final float HANDLE_RADIUS = 56f;
     private static final float TOUCH_TOLERANCE = 100f;
-    /** 手柄往内(四边形中心方向)偏移的距离, 避免手指挡住棋盘边线 */
-    private static final float HANDLE_OFFSET = 240f;
+    /** 手柄往内(四边形中心方向)偏移：紧贴角点但不覆盖边线交汇处（虚线连线指示角点） */
+    private static final float HANDLE_OFFSET = 130f;
     /** 放大镜半径（屏幕像素） */
     private static final float MAGNIFIER_RADIUS = 100f;
     /** 放大镜放大倍数 */
